@@ -340,6 +340,41 @@ func isClipboardEmptyErr(err error, stderr string) bool {
 	return false
 }
 
+func readLimitedCommandOutput(parent context.Context, timeout time.Duration, limit int64, name string, args ...string) ([]byte, bool, string, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	var stderrBuf bytes.Buffer
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stderr = &stderrBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, false, "", err
+	}
+
+	out, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
+	if int64(len(out)) > limit {
+		// Cancel and close the pipe immediately so large clipboards (e.g. >16MB)
+		// don't block wl-paste until the 1s command timeout expires.
+		cancel()
+		_ = stdout.Close()
+		_ = cmd.Wait()
+		return nil, true, stderrBuf.String(), nil
+	}
+
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		return nil, false, stderrBuf.String(), waitErr
+	}
+	if readErr != nil {
+		return nil, false, stderrBuf.String(), readErr
+	}
+	return out, false, stderrBuf.String(), nil
+}
+
 func (w *WaylandTextInjector) readClipboard() (snap *clipboardSnapshot, empty bool, status string) {
 	if _, err := exec.LookPath("wl-paste"); err != nil {
 		return nil, false, "wl_paste_missing"
@@ -363,39 +398,22 @@ func (w *WaylandTextInjector) readClipboard() (snap *clipboardSnapshot, empty bo
 		return nil, true, "empty"
 	}
 
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 1000*time.Millisecond)
-	defer cancel2()
 	var args []string
 	if isTextMime(mime) {
 		args = append(args, "--no-newline")
 	}
 	args = append(args, "--type", mime)
 
-	var pasteStderr bytes.Buffer
-	pasteCmd := exec.CommandContext(ctx2, "wl-paste", args...)
-	pasteCmd.Stderr = &pasteStderr
-	stdout, err := pasteCmd.StdoutPipe()
-	if err != nil {
-		return nil, false, "read_err"
-	}
-	if err := pasteCmd.Start(); err != nil {
-		return nil, false, "read_err"
-	}
-	out, readErr := io.ReadAll(io.LimitReader(stdout, maxClipboardBackupB+1))
-	waitErr := pasteCmd.Wait()
-	if len(out) > maxClipboardBackupB {
+	out, truncated, stderrText, readErr := readLimitedCommandOutput(context.Background(), 1000*time.Millisecond, maxClipboardBackupB, "wl-paste", args...)
+	if truncated {
 		logger.Infof("Clipboard backup skipped (>16MB limit, mime=%s)", mime)
 		return nil, false, "skipped_large"
 	}
-	if waitErr != nil || readErr != nil {
-		errToCheck := waitErr
-		if errToCheck == nil {
-			errToCheck = readErr
-		}
-		if isClipboardEmptyErr(errToCheck, pasteStderr.String()) {
+	if readErr != nil {
+		if isClipboardEmptyErr(readErr, stderrText) {
 			return nil, true, "empty"
 		}
-		logger.Debugf("Clipboard read skipped (%v: %s)", errToCheck, strings.TrimSpace(pasteStderr.String()))
+		logger.Debugf("Clipboard read skipped (%v: %s)", readErr, strings.TrimSpace(stderrText))
 		return nil, false, "read_err"
 	}
 	return &clipboardSnapshot{data: out, mimeType: mime}, false, "ok"

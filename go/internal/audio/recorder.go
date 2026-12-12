@@ -570,8 +570,6 @@ func (r *PipeWireRecorder) Stop() *RecordedAudio {
 	cmd := r.cmd
 	doneCh := r.doneCh
 	startedAt := r.startedAt
-	preRollMs := r.preRollMs
-	enabled := r.enabled
 	r.mu.Unlock()
 
 	// Drain trailing PipeWire buffer (~80ms) so the last syllable isn't clipped
@@ -596,10 +594,14 @@ func (r *PipeWireRecorder) Stop() *RecordedAudio {
 	copy(raw, r.buf)
 	r.buf = r.buf[:0]
 	stderrTail := r.stderrTail
+	preRollMs := r.preRollMs
+	enabled := r.enabled
 	r.mu.Unlock()
 
 	if onDemand && preRollMs > 0 && enabled {
 		r.reconcileSupervisor(true)
+	} else if !onDemand && (!enabled || preRollMs == 0) {
+		r.reconcileSupervisor(false)
 	}
 
 	elapsed := time.Since(startedAt)

@@ -70,6 +70,7 @@ func Uninstall() error {
 		return err
 	}
 	_ = runCmd("systemctl", "--user", "daemon-reload")
+	_ = exec.Command("systemctl", "--user", "reset-failed", ServiceName).Run()
 	fmt.Printf("Removed %s\n", unitPath)
 	return nil
 }

@@ -1,6 +1,7 @@
 package injector
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"sync"
@@ -222,5 +223,20 @@ func TestBackToBackDictationReusesAndRestoresOriginalSnapshot(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("timed out waiting for re-armed restore after CancelBackup")
+	}
+}
+
+func TestReadLimitedCommandOutputTruncatesWithoutTimeout(t *testing.T) {
+	started := time.Now()
+	out, truncated, _, err := readLimitedCommandOutput(context.Background(), 2*time.Second, 1024, "sh", "-c", "yes x")
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("expected nil error on truncated stream, got %v", err)
+	}
+	if !truncated {
+		t.Fatalf("expected truncated=true, got false (len=%d)", len(out))
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("expected immediate cancellation without waiting for timeout, took %v", elapsed)
 	}
 }

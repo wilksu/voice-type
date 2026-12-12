@@ -87,3 +87,65 @@ func TestPCM16RMS(t *testing.T) {
 		t.Fatalf("expected ~0.5 RMS, got %v", got)
 	}
 }
+
+func TestStopStopsBackgroundSupervisorWhenDisabledMidCapture(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*PipeWireRecorder)
+	}{
+		{
+			name:   "disable-preroll-mid-capture",
+			mutate: func(r *PipeWireRecorder) { r.SetPreRollMs(0) },
+		},
+		{
+			name:   "disable-service-mid-capture",
+			mutate: func(r *PipeWireRecorder) { r.SetEnabled(false) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewPipeWireRecorder(16000)
+			stopCh := make(chan struct{})
+			doneCh := make(chan struct{})
+			close(doneCh)
+
+			r.mu.Lock()
+			r.enabled = true
+			r.preRollMs = 200
+			r.capturing = true
+			r.onDemand = false
+			r.startedAt = time.Now()
+			r.bgStopCh = stopCh
+			r.bgDoneCh = doneCh
+			r.buf = []byte{1, 0, 2, 0}
+			r.mu.Unlock()
+
+			tc.mutate(r)
+
+			select {
+			case <-stopCh:
+				t.Fatalf("background supervisor stopped prematurely while capture was active")
+			default:
+			}
+
+			rec := r.Stop()
+			if rec == nil || len(rec.Samples) != 2 {
+				t.Fatalf("expected recorded samples from Stop, got %+v", rec)
+			}
+
+			select {
+			case <-stopCh:
+			default:
+				t.Fatalf("expected Stop to shut down background supervisor when disabled/preRoll=0")
+			}
+
+			r.mu.Lock()
+			stillSet := r.bgStopCh != nil
+			r.mu.Unlock()
+			if stillSet {
+				t.Fatalf("expected bgStopCh to be cleared after Stop")
+			}
+		})
+	}
+}
