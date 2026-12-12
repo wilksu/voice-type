@@ -26,12 +26,25 @@ const (
 	keyLeftCtrl         = 29
 	keyLeftShift        = 42
 	keyV                = 47
-	maxClipboardBackupB = 4 * 1024 * 1024 // 4MB cap to stay lightweight
-	minPasteDelayMs     = 100
-	minRestoreDelayMs   = 700
+	maxClipboardBackupB = 16 * 1024 * 1024 // 16MB cap for screenshots/rich copies
 	defaultKeyDelayMs   = 15
 	textPlainUTF8Mime   = "text/plain;charset=utf-8"
 )
+
+var (
+	sensitiveOnce      sync.Once
+	sensitiveSupported bool
+)
+
+func wlCopySupportsSensitive() bool {
+	sensitiveOnce.Do(func() {
+		out, err := exec.Command("wl-copy", "--help").CombinedOutput()
+		if err == nil || len(out) > 0 {
+			sensitiveSupported = strings.Contains(string(out), "--sensitive")
+		}
+	})
+	return sensitiveSupported
+}
 
 type InjectStats struct {
 	ReadClipMs     int64
@@ -43,16 +56,57 @@ type InjectStats struct {
 	BackupStatus   string
 }
 
+type clipboardSnapshot struct {
+	data     []byte
+	mimeType string
+}
+
+type pendingRestore struct {
+	seq          int64
+	timer        *time.Timer
+	snap         *clipboardSnapshot
+	wasEmpty     bool
+	status       string
+	injectedText string
+	cancelled    bool
+}
+
+type preBackupState struct {
+	done          chan struct{}
+	snap          *clipboardSnapshot
+	wasEmpty      bool
+	status        string
+	reusedPending *pendingRestore
+}
+
+// WaylandTextInjector writes recognized text to Wayland CLIPBOARD and simulates Ctrl+V.
+// Lock order: opMu -> mu / stateMu (never acquire opMu while holding stateMu).
 type WaylandTextInjector struct {
 	cfg         config.InjectorConfig
 	mu          sync.Mutex
 	opMu        sync.Mutex
+	stateMu     sync.Mutex
 	ydotooldCmd *exec.Cmd
 	pasteSeq    atomic.Int64
+	pending     *pendingRestore
+	preBackup   *preBackupState
+
+	// Injectable hooks for deterministic unit testing
+	readClipboardFn   func() (*clipboardSnapshot, bool, string)
+	readCurrentTextFn func() (string, error)
+	writeClipboardFn  func(data []byte, mimeType string, sensitive bool) error
+	clearClipboardFn  func() error
+	triggerPasteFn    func(cfg config.InjectorConfig) error
 }
 
 func NewWaylandTextInjector(cfg config.InjectorConfig) *WaylandTextInjector {
-	return &WaylandTextInjector{cfg: cfg}
+	w := &WaylandTextInjector{cfg: cfg}
+	w.readClipboardFn = w.readClipboard
+	w.readCurrentTextFn = w.readCurrentPlainText
+	w.writeClipboardFn = w.writeClipboard
+	w.clearClipboardFn = w.clearClipboard
+	w.triggerPasteFn = w.triggerPaste
+	return w
 }
 
 func (w *WaylandTextInjector) UpdateConfig(cfg config.InjectorConfig) {
@@ -69,15 +123,15 @@ func (w *WaylandTextInjector) snapshotConfig() config.InjectorConfig {
 }
 
 func effectivePasteDelayMs(configured int) int {
-	if configured < minPasteDelayMs {
-		return minPasteDelayMs
+	if configured < 0 {
+		return 0
 	}
 	return configured
 }
 
 func effectiveRestoreDelayMs(configured int) int {
-	if configured < minRestoreDelayMs {
-		return minRestoreDelayMs
+	if configured < 0 {
+		return 0
 	}
 	return configured
 }
@@ -219,6 +273,17 @@ func (w *WaylandTextInjector) EnsureYdotoold() error {
 }
 
 func (w *WaylandTextInjector) Cleanup() {
+	w.stateMu.Lock()
+	if w.pending != nil {
+		w.pending.cancelled = true
+		if w.pending.timer != nil {
+			w.pending.timer.Stop()
+		}
+		w.pending = nil
+	}
+	w.preBackup = nil
+	w.stateMu.Unlock()
+
 	w.mu.Lock()
 	cmd := w.ydotooldCmd
 	w.ydotooldCmd = nil
@@ -237,11 +302,6 @@ func (w *WaylandTextInjector) Cleanup() {
 	}
 }
 
-type clipboardSnapshot struct {
-	data     []byte
-	mimeType string
-}
-
 func pickPrimaryMime(listOutput string) string {
 	var firstValid string
 	for _, line := range strings.Split(listOutput, "\n") {
@@ -257,6 +317,11 @@ func pickPrimaryMime(listOutput string) string {
 		}
 	}
 	return firstValid
+}
+
+func isTextMime(mime string) bool {
+	lower := strings.ToLower(strings.TrimSpace(mime))
+	return strings.HasPrefix(lower, "text/") || lower == "utf8_string"
 }
 
 func isClipboardEmptyErr(err error, stderr string) bool {
@@ -300,30 +365,68 @@ func (w *WaylandTextInjector) readClipboard() (snap *clipboardSnapshot, empty bo
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 1000*time.Millisecond)
 	defer cancel2()
+	var args []string
+	if isTextMime(mime) {
+		args = append(args, "--no-newline")
+	}
+	args = append(args, "--type", mime)
+
 	var pasteStderr bytes.Buffer
-	pasteCmd := exec.CommandContext(ctx2, "wl-paste", "--no-newline", "--type", mime)
+	pasteCmd := exec.CommandContext(ctx2, "wl-paste", args...)
 	pasteCmd.Stderr = &pasteStderr
-	out, err := pasteCmd.Output()
+	stdout, err := pasteCmd.StdoutPipe()
 	if err != nil {
-		if isClipboardEmptyErr(err, pasteStderr.String()) {
-			return nil, true, "empty"
-		}
-		logger.Debugf("Clipboard read skipped (%v: %s)", err, strings.TrimSpace(pasteStderr.String()))
 		return nil, false, "read_err"
 	}
+	if err := pasteCmd.Start(); err != nil {
+		return nil, false, "read_err"
+	}
+	out, readErr := io.ReadAll(io.LimitReader(stdout, maxClipboardBackupB+1))
+	waitErr := pasteCmd.Wait()
 	if len(out) > maxClipboardBackupB {
+		logger.Infof("Clipboard backup skipped (>16MB limit, mime=%s)", mime)
 		return nil, false, "skipped_large"
+	}
+	if waitErr != nil || readErr != nil {
+		errToCheck := waitErr
+		if errToCheck == nil {
+			errToCheck = readErr
+		}
+		if isClipboardEmptyErr(errToCheck, pasteStderr.String()) {
+			return nil, true, "empty"
+		}
+		logger.Debugf("Clipboard read skipped (%v: %s)", errToCheck, strings.TrimSpace(pasteStderr.String()))
+		return nil, false, "read_err"
 	}
 	return &clipboardSnapshot{data: out, mimeType: mime}, false, "ok"
 }
 
-func (w *WaylandTextInjector) writeClipboard(data []byte, mimeType string) error {
+func (w *WaylandTextInjector) readCurrentPlainText() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "wl-paste", "--no-newline", "--type", textPlainUTF8Mime)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func buildWlCopyArgs(mimeType string, sensitive bool) []string {
+	var args []string
+	if sensitive {
+		args = append(args, "--sensitive")
+	}
+	if mimeType != "" {
+		args = append(args, "--type", mimeType)
+	}
+	return args
+}
+
+func (w *WaylandTextInjector) writeClipboard(data []byte, mimeType string, sensitive bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	var args []string
-	if mimeType != "" {
-		args = []string{"--type", mimeType}
-	}
+	args := buildWlCopyArgs(mimeType, sensitive && wlCopySupportsSensitive())
 	// Do NOT attach stdout/stderr pipes (e.g. CombinedOutput) to wl-copy:
 	// wl-copy forks a background child to serve Wayland selection offers, and
 	// that child inherits pipe FDs and prevents Go's pipe reader from seeing EOF.
@@ -357,6 +460,120 @@ func (w *WaylandTextInjector) triggerPaste(cfg config.InjectorConfig) error {
 	return nil
 }
 
+// BeginBackup starts an asynchronous clipboard snapshot at recording start so
+// post-ASR injection incurs zero clipboard-read latency. If a prior restore timer
+// is still pending, it is paused and its original user snapshot is reused.
+func (w *WaylandTextInjector) BeginBackup() {
+	cfg := w.snapshotConfig()
+	if !cfg.RestoreClipboard {
+		return
+	}
+
+	w.stateMu.Lock()
+	if w.pending != nil {
+		p := w.pending
+		p.cancelled = true
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		w.pending = nil
+
+		done := make(chan struct{})
+		close(done)
+		w.preBackup = &preBackupState{
+			done:          done,
+			snap:          p.snap,
+			wasEmpty:      p.wasEmpty,
+			status:        p.status,
+			reusedPending: p,
+		}
+		w.stateMu.Unlock()
+		return
+	}
+
+	done := make(chan struct{})
+	pb := &preBackupState{done: done}
+	w.preBackup = pb
+	w.stateMu.Unlock()
+
+	go func() {
+		defer close(done)
+		snap, empty, status := w.readClipboardFn()
+		w.stateMu.Lock()
+		pb.snap = snap
+		pb.wasEmpty = empty
+		pb.status = status
+		w.stateMu.Unlock()
+	}()
+}
+
+// CancelBackup discards an unused recording-time backup and re-arms any prior
+// pending restore that was paused for back-to-back dictation.
+func (w *WaylandTextInjector) CancelBackup() {
+	w.stateMu.Lock()
+	pb := w.preBackup
+	w.preBackup = nil
+	var rearm *pendingRestore
+	if pb != nil && pb.reusedPending != nil && w.pending == nil {
+		rearm = pb.reusedPending
+		rearm.cancelled = false
+		w.pending = rearm
+	}
+	w.stateMu.Unlock()
+
+	if rearm != nil {
+		delay := effectiveRestoreDelayMs(w.snapshotConfig().RestoreDelayMs)
+		w.stateMu.Lock()
+		if !rearm.cancelled && w.pending == rearm {
+			rearm.timer = time.AfterFunc(time.Duration(delay)*time.Millisecond, func() {
+				w.executeRestore(rearm)
+			})
+		}
+		w.stateMu.Unlock()
+	}
+}
+
+func (w *WaylandTextInjector) executeRestore(pr *pendingRestore) {
+	w.stateMu.Lock()
+	if pr.cancelled || w.pending != pr {
+		w.stateMu.Unlock()
+		return
+	}
+	w.stateMu.Unlock()
+
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
+	w.stateMu.Lock()
+	if pr.cancelled || w.pending != pr || w.pasteSeq.Load() != pr.seq {
+		w.stateMu.Unlock()
+		return
+	}
+	w.pending = nil
+	w.stateMu.Unlock()
+
+	// Compare-and-Restore (fail-safe): only restore if clipboard still holds our injected text.
+	cur, err := w.readCurrentTextFn()
+	if err != nil || cur != pr.injectedText {
+		logger.Debugf("Clipboard changed or unreadable before restore (err=%v); skipping restore", err)
+		return
+	}
+
+	if pr.snap != nil {
+		if err := w.writeClipboardFn(pr.snap.data, pr.snap.mimeType, false); err != nil {
+			logger.Warnf("Clipboard restore failed (mime=%s): %v", pr.snap.mimeType, err)
+		} else {
+			logger.Debugf("Clipboard restored (mime=%s, bytes=%d)", pr.snap.mimeType, len(pr.snap.data))
+		}
+	} else if pr.wasEmpty {
+		if err := w.clearClipboardFn(); err != nil {
+			logger.Warnf("Clipboard clear failed: %v", err)
+		} else {
+			logger.Debugf("Clipboard cleared (was empty before inject)")
+		}
+	}
+}
+
 func (w *WaylandTextInjector) Inject(text string) error {
 	_, err := w.InjectWithStats(text)
 	return err
@@ -365,6 +582,7 @@ func (w *WaylandTextInjector) Inject(text string) error {
 func (w *WaylandTextInjector) InjectWithStats(text string) (InjectStats, error) {
 	var stats InjectStats
 	if text == "" {
+		w.CancelBackup()
 		stats.BackupStatus = "empty_text"
 		return stats, nil
 	}
@@ -374,20 +592,52 @@ func (w *WaylandTextInjector) InjectWithStats(text string) (InjectStats, error) 
 
 	tStart := time.Now()
 	cfg := w.snapshotConfig()
+
+	w.stateMu.Lock()
+	pb := w.preBackup
+	w.preBackup = nil
+	var prevPending *pendingRestore
+	if w.pending != nil {
+		prevPending = w.pending
+		prevPending.cancelled = true
+		if prevPending.timer != nil {
+			prevPending.timer.Stop()
+		}
+		w.pending = nil
+	}
+	w.stateMu.Unlock()
+
 	seq := w.pasteSeq.Add(1)
 
 	var snap *clipboardSnapshot
 	var wasEmpty bool
 	if cfg.RestoreClipboard {
 		tRead := time.Now()
-		snap, wasEmpty, stats.BackupStatus = w.readClipboard()
+		if pb != nil {
+			select {
+			case <-pb.done:
+				w.stateMu.Lock()
+				snap = pb.snap
+				wasEmpty = pb.wasEmpty
+				stats.BackupStatus = pb.status
+				w.stateMu.Unlock()
+			case <-time.After(800 * time.Millisecond):
+				stats.BackupStatus = "prebackup_timeout"
+			}
+		} else if prevPending != nil {
+			snap = prevPending.snap
+			wasEmpty = prevPending.wasEmpty
+			stats.BackupStatus = prevPending.status
+		} else {
+			snap, wasEmpty, stats.BackupStatus = w.readClipboardFn()
+		}
 		stats.ReadClipMs = time.Since(tRead).Milliseconds()
 	} else {
 		stats.BackupStatus = "disabled"
 	}
 
 	tWrite := time.Now()
-	if err := w.writeClipboard([]byte(text), textPlainUTF8Mime); err != nil {
+	if err := w.writeClipboardFn([]byte(text), textPlainUTF8Mime, true); err != nil {
 		stats.WriteClipMs = time.Since(tWrite).Milliseconds()
 		stats.TotalMs = time.Since(tStart).Milliseconds()
 		return stats, fmt.Errorf("wl-copy failed: %w", err)
@@ -396,10 +646,12 @@ func (w *WaylandTextInjector) InjectWithStats(text string) (InjectStats, error) 
 
 	pasteDelay := effectivePasteDelayMs(cfg.PasteDelayMs)
 	stats.PasteDelayMs = pasteDelay
-	time.Sleep(time.Duration(pasteDelay) * time.Millisecond)
+	if pasteDelay > 0 {
+		time.Sleep(time.Duration(pasteDelay) * time.Millisecond)
+	}
 
 	tYdo := time.Now()
-	if err := w.triggerPaste(cfg); err != nil {
+	if err := w.triggerPasteFn(cfg); err != nil {
 		stats.YdotoolMs = time.Since(tYdo).Milliseconds()
 		stats.TotalMs = time.Since(tStart).Milliseconds()
 		return stats, err
@@ -409,25 +661,19 @@ func (w *WaylandTextInjector) InjectWithStats(text string) (InjectStats, error) 
 	if cfg.RestoreClipboard && (snap != nil || wasEmpty) {
 		restoreDelay := effectiveRestoreDelayMs(cfg.RestoreDelayMs)
 		stats.RestoreDelayMs = restoreDelay
-		go func(mySeq int64, prev *clipboardSnapshot, emptyBefore bool, wait time.Duration) {
-			time.Sleep(wait)
-			if w.pasteSeq.Load() != mySeq {
-				return
-			}
-			if prev != nil {
-				if err := w.writeClipboard(prev.data, prev.mimeType); err != nil {
-					logger.Warnf("Clipboard restore failed (mime=%s): %v", prev.mimeType, err)
-				} else {
-					logger.Debugf("Clipboard restored (mime=%s, bytes=%d)", prev.mimeType, len(prev.data))
-				}
-			} else if emptyBefore {
-				if err := w.clearClipboard(); err != nil {
-					logger.Warnf("Clipboard clear failed: %v", err)
-				} else {
-					logger.Debugf("Clipboard cleared (was empty before inject)")
-				}
-			}
-		}(seq, snap, wasEmpty, time.Duration(restoreDelay)*time.Millisecond)
+		pr := &pendingRestore{
+			seq:          seq,
+			snap:         snap,
+			wasEmpty:     wasEmpty,
+			status:       stats.BackupStatus,
+			injectedText: text,
+		}
+		w.stateMu.Lock()
+		w.pending = pr
+		pr.timer = time.AfterFunc(time.Duration(restoreDelay)*time.Millisecond, func() {
+			w.executeRestore(pr)
+		})
+		w.stateMu.Unlock()
 	}
 
 	stats.TotalMs = time.Since(tStart).Milliseconds()
