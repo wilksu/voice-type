@@ -19,9 +19,10 @@ const (
 )
 
 type HotkeyConfig struct {
-	Key            string  `json:"key"`
-	Mode           string  `json:"mode"`
-	MinDurationSec float64 `json:"min_duration_sec"`
+	Key              string  `json:"key"`
+	Mode             string  `json:"mode"`
+	MinDurationSec   float64 `json:"min_duration_sec"`
+	RequireTextInput bool    `json:"require_text_input"`
 }
 
 type AsrConfig struct {
@@ -74,6 +75,7 @@ type InjectorConfig struct {
 	PasteDelayMs     int    `json:"paste_delay_ms"`
 	RestoreClipboard bool   `json:"restore_clipboard"`
 	RestoreDelayMs   int    `json:"restore_delay_ms"`
+	RestoreFocus     bool   `json:"restore_focus"`
 }
 
 type NotifyConfig struct {
@@ -110,9 +112,10 @@ func defaultThreads() int {
 func DefaultConfig() AppConfig {
 	return AppConfig{
 		Hotkey: HotkeyConfig{
-			Key:            "KEY_RIGHTALT",
-			Mode:           "push_to_talk",
-			MinDurationSec: 0.3,
+			Key:              "KEY_RIGHTALT",
+			Mode:             "push_to_talk",
+			MinDurationSec:   0.3,
+			RequireTextInput: true,
 		},
 		Asr: AsrConfig{
 			Engine:     "firered",
@@ -136,9 +139,10 @@ func DefaultConfig() AppConfig {
 		},
 		Injector: InjectorConfig{
 			PasteShortcut:    "ctrl+v",
-			PasteDelayMs:     60,
+			PasteDelayMs:     100,
 			RestoreClipboard: true,
-			RestoreDelayMs:   350,
+			RestoreDelayMs:   750,
+			RestoreFocus:     true,
 		},
 		Notify: NotifyConfig{
 			Enabled:          true,

@@ -221,6 +221,22 @@
     </div>
 
     <div class="row">
+      <label>仅在输入框内触发</label>
+      <div class="inline">
+        <input id="requireTextInput" type="checkbox" style="width:auto;" />
+        <span style="color:var(--muted);font-size:13px;">未检测到输入焦点时不启动录音（若终端/旧应用无法触发可关闭）</span>
+      </div>
+    </div>
+
+    <div class="row">
+      <label>自动切回原窗口</label>
+      <div class="inline">
+        <input id="restoreFocus" type="checkbox" style="width:auto;" />
+        <span style="color:var(--muted);font-size:13px;">识别期间若焦点被弹窗/其他窗口抢走，上屏前自动切回原窗口</span>
+      </div>
+    </div>
+
+    <div class="row">
       <label>状态提示方式</label>
       <select id="notifyMode">
         <option value="hud">底部半透明胶囊 + 轻提示音</option>
@@ -545,12 +561,14 @@ el("saveBtn").addEventListener("click", async () => {
   const payload = {
     hotkey_key: el("hotkeyKey").value.trim(),
     hotkey_mode: el("hotkeyMode").value,
+    require_text_input: el("requireTextInput").checked,
     asr_engine: el("asrEngine").value,
     asr_preview_engine: el("asrPreviewEngine").value,
     asr_language: el("asrLanguage").value,
     max_rss_mb: Math.max(0, Number(el("maxRssMb").value) || 0),
     paste_shortcut: el("pasteShortcut").value,
     restore_clipboard: el("restoreClipboard").checked,
+    restore_focus: el("restoreFocus").checked,
     notify_mode: el("notifyMode").value,
     hud_bottom_percent: Number(el("hudBottom").value),
     polish_enabled: el("polishEnabled").checked,
@@ -580,6 +598,7 @@ el("saveBtn").addEventListener("click", async () => {
   const cfg = await res.json();
   el("hotkeyKey").value = cfg.hotkey.key || "KEY_RIGHTALT";
   el("hotkeyMode").value = cfg.hotkey.mode || "push_to_talk";
+  el("requireTextInput").checked = cfg.hotkey.require_text_input !== false;
   populateEngineSelects(
     cfg.engines,
     cfg.asr && cfg.asr.engine,
@@ -589,6 +608,7 @@ el("saveBtn").addEventListener("click", async () => {
   el("maxRssMb").value = (cfg.asr && typeof cfg.asr.max_rss_mb === "number") ? cfg.asr.max_rss_mb : 2560;
   el("pasteShortcut").value = cfg.injector.paste_shortcut || "ctrl+v";
   el("restoreClipboard").checked = !!cfg.injector.restore_clipboard;
+  el("restoreFocus").checked = cfg.injector.restore_focus !== false;
   el("notifyMode").value = cfg.notify.mode || "hud";
   const pct = cfg.notify.hud_bottom_percent || 12;
   el("hudBottom").value = pct;

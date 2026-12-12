@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"log"
 	"math"
 	"os"
 	"strconv"
@@ -16,6 +15,7 @@ import (
 	"voice-type/internal/config"
 	"voice-type/internal/hotkey"
 	"voice-type/internal/injector"
+	"voice-type/internal/kwin"
 	"voice-type/internal/logger"
 	"voice-type/internal/notify"
 	"voice-type/internal/polish"
@@ -44,26 +44,48 @@ func ComputeRMS(samples []float32) float64 {
 	return math.Sqrt(sum / float64(len(samples)))
 }
 
+type SpeechStats struct {
+	TotalRMS     float64
+	PeakFrameRMS float64
+	ActiveFrames int
+}
+
+// AnalyzeSpeech checks whether samples contain active speech frames above typical
+// background fan/mic hum while allowing brief quiet utterances inside longer holds.
+func AnalyzeSpeech(samples []float32, sampleRate int) (bool, SpeechStats) {
+	totalRMS := ComputeRMS(samples)
+	stats := SpeechStats{TotalRMS: totalRMS}
+	if len(samples) == 0 || totalRMS < 0.002 {
+		return false, stats
+	}
+
+	frameSize := sampleRate / 20 // 50ms
+	if frameSize <= 0 || len(samples) < frameSize {
+		stats.PeakFrameRMS = totalRMS
+		if totalRMS >= 0.009 {
+			stats.ActiveFrames = 1
+			return true, stats
+		}
+		return false, stats
+	}
+
+	for i := 0; i+frameSize <= len(samples); i += frameSize {
+		frameRMS := ComputeRMS(samples[i : i+frameSize])
+		if frameRMS > stats.PeakFrameRMS {
+			stats.PeakFrameRMS = frameRMS
+		}
+		if frameRMS >= 0.009 {
+			stats.ActiveFrames++
+		}
+	}
+	return stats.ActiveFrames >= 2, stats
+}
+
 // HasSpeech returns true only when audio has enough active speech frames above
 // typical mic noise/fan hum, preventing "嗯/可以" hallucinations on silence.
 func HasSpeech(samples []float32, sampleRate int) bool {
-	if ComputeRMS(samples) < 0.007 {
-		return false
-	}
-	frameSize := sampleRate / 20 // 50ms
-	if frameSize <= 0 || len(samples) < frameSize {
-		return ComputeRMS(samples) >= 0.012
-	}
-	activeFrames := 0
-	for i := 0; i+frameSize <= len(samples); i += frameSize {
-		if ComputeRMS(samples[i:i+frameSize]) >= 0.012 {
-			activeFrames++
-			if activeFrames >= 2 {
-				return true
-			}
-		}
-	}
-	return false
+	ok, _ := AnalyzeSpeech(samples, sampleRate)
+	return ok
 }
 
 // FindPauseSplit looks for a natural >=350ms quiet pause after at least 2.0s of audio,
@@ -109,6 +131,7 @@ type VoiceTypeApp struct {
 	notifier   *notify.StatusNotifier
 
 	mu               sync.Mutex
+	processMu        sync.Mutex
 	listener         *hotkey.EvdevListener
 	tray             *tray.Tray
 	enabled          atomic.Bool
@@ -119,6 +142,8 @@ type VoiceTypeApp struct {
 	reloadCh         chan struct{}
 	sessionID        atomic.Int64
 	previewStop      chan struct{}
+	previewDone      chan struct{}
+	targetCaptureCh  <-chan kwin.WindowTarget
 	committedParts   []string
 	committedSamples int
 }
@@ -157,30 +182,68 @@ func New(cfgPath string, cfg config.AppConfig) *VoiceTypeApp {
 func (a *VoiceTypeApp) onStart() {
 	a.mu.Lock()
 	sid := a.sessionID.Add(1)
+	hk := a.cfg.Hotkey
+	a.mu.Unlock()
+
+	hasTextInput, textInputKnown := kwin.QueryActiveTextInput()
+	if hk.RequireTextInput && textInputKnown && !hasTextInput {
+		logger.Infof("[sid=%d] Ignored hotkey: no text-input focus (kwin_text_input=false)", sid)
+		return
+	}
+
 	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	captureCh := make(chan kwin.WindowTarget, 1)
+
+	a.mu.Lock()
 	a.previewStop = stopCh
+	a.previewDone = doneCh
+	a.targetCaptureCh = captureCh
 	a.committedParts = nil
 	a.committedSamples = 0
 	notifier := a.notifier
 	prevAsr := a.previewAsr
-	err := a.recorder.Start()
 	a.mu.Unlock()
 
+	go func() {
+		captureCh <- kwin.CaptureActiveWindow()
+	}()
+
+	err := a.recorder.Start()
 	if err != nil {
-		log.Printf("Failed to start recording: %v", err)
+		close(doneCh)
+		a.mu.Lock()
+		if a.previewDone == doneCh {
+			a.previewDone = nil
+			a.previewStop = nil
+			a.targetCaptureCh = nil
+		}
+		a.mu.Unlock()
+		logger.Errorf("[sid=%d] Failed to start recording: %v", sid, err)
 		notifier.OnError("录音失败", err.Error())
 		return
 	}
+
 	a.mu.Lock()
 	a.recording = true
 	a.mu.Unlock()
+
 	notifier.OnListeningStart()
+	textInputDiag := "n/a"
+	if textInputKnown {
+		textInputDiag = fmt.Sprintf("%t", hasTextInput)
+	}
+	logger.Infof("[sid=%d] Recording started (hotkey=%s mode=%s kwin_text_input=%s)", sid, hk.Key, hk.Mode, textInputDiag)
 	if prevAsr != nil {
-		go a.previewLoop(sid, stopCh, prevAsr)
+		go a.previewLoop(sid, stopCh, doneCh, prevAsr)
+	} else {
+		close(doneCh)
 	}
 }
 
-func (a *VoiceTypeApp) previewLoop(sid int64, stopCh <-chan struct{}, prevAsr asr.Recognizer) {
+func (a *VoiceTypeApp) previewLoop(sid int64, stopCh <-chan struct{}, doneCh chan struct{}, prevAsr asr.Recognizer) {
+	defer close(doneCh)
+
 	lastShown := ""
 	select {
 	case <-stopCh:
@@ -267,34 +330,73 @@ func (a *VoiceTypeApp) previewLoop(sid int64, stopCh <-chan struct{}, prevAsr as
 
 func (a *VoiceTypeApp) onStop() {
 	a.mu.Lock()
+	sid := a.sessionID.Load()
+	wasRecording := a.recording
 	a.recording = false
 	if a.previewStop != nil {
 		close(a.previewStop)
 		a.previewStop = nil
 	}
-	rec := a.recorder.Stop()
+	previewDone := a.previewDone
+	a.previewDone = nil
+	captureCh := a.targetCaptureCh
+	a.targetCaptureCh = nil
 	minDur := a.cfg.Hotkey.MinDurationSec
 	notifier := a.notifier
 	a.mu.Unlock()
 
-	if rec == nil || rec.DurationSec < minDur {
+	if !wasRecording {
+		return
+	}
+
+	rec := a.recorder.Stop()
+	if rec == nil {
+		logger.Infof("[sid=%d] Dropped: no audio recorded (min=%.2fs)", sid, minDur)
+		notifier.OnDone("")
+		return
+	}
+	logger.Infof("[sid=%d] Recording stopped (audio=%.2fs wall=%.2fs samples=%d)", sid, rec.DurationSec, rec.ElapsedSec, len(rec.Samples))
+	if rec.DurationSec < minDur {
+		logger.Infof("[sid=%d] Dropped: recording too short (audio=%.2fs < min=%.2fs wall=%.2fs)", sid, rec.DurationSec, minDur, rec.ElapsedSec)
 		notifier.OnDone("")
 		return
 	}
 
-	go a.processAudio(rec.Samples, rec.SampleRate, rec.DurationSec)
+	go a.processAudio(sid, rec.Samples, rec.SampleRate, rec.DurationSec, previewDone, captureCh)
 }
 
-func (a *VoiceTypeApp) processAudio(samples []float32, sampleRate int, durationSec float64) {
+func (a *VoiceTypeApp) processAudio(sid int64, samples []float32, sampleRate int, durationSec float64, previewDone <-chan struct{}, captureCh <-chan kwin.WindowTarget) {
 	t0 := time.Now()
+	a.processMu.Lock()
+	defer a.processMu.Unlock()
+	queueWaitMs := time.Since(t0).Milliseconds()
+	if queueWaitMs > 5 {
+		logger.Infof("[sid=%d] Waited %dms for previous pipeline job", sid, queueWaitMs)
+	}
+
+	// Wait briefly for preview goroutine to unwind so preview and final ASR don't contend for CPU threads.
+	if previewDone != nil {
+		select {
+		case <-previewDone:
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+
 	a.mu.Lock()
 	notifier := a.notifier
 	asrRec := a.asr
 	polisher := a.polisher
 	inj := a.injector
+	listener := a.listener
+	engineName := a.cfg.Asr.Engine
+	logTranscript := a.cfg.Logging.LogTranscript
+	restoreFocus := a.cfg.Injector.RestoreFocus
 	a.mu.Unlock()
 
-	if !HasSpeech(samples, sampleRate) {
+	ok, speechStats := AnalyzeSpeech(samples, sampleRate)
+	if !ok {
+		logger.Infof("[sid=%d] Dropped: no active speech (audio=%.2fs rms=%.4f peak_frame=%.4f active_frames=%d)",
+			sid, durationSec, speechStats.TotalRMS, speechStats.PeakFrameRMS, speechStats.ActiveFrames)
 		notifier.OnDone("")
 		return
 	}
@@ -305,39 +407,92 @@ func (a *VoiceTypeApp) processAudio(samples []float32, sampleRate int, durationS
 	rawText, err := asrRec.Transcribe(samples, sampleRate)
 	asrMs := time.Since(tAsr).Milliseconds()
 	if err != nil {
-		log.Printf("ASR failed: %v", err)
+		logger.Errorf("[sid=%d] ASR failed (%dms, engine=%s): %v", sid, asrMs, engineName, err)
 		notifier.OnError("识别失败", err.Error())
 		return
 	}
 	rawText = strings.TrimSpace(rawText)
 
 	if rawText == "" {
+		logger.Infof("[sid=%d] Dropped: ASR returned empty text (audio=%.2fs asr=%dms engine=%s)", sid, durationSec, asrMs, engineName)
 		notifier.OnDone("")
 		return
 	}
 
 	finalText := rawText
 	var polishMs int64
+	polishStatus := "disabled"
 	if a.polishEnabled.Load() {
 		tPolish := time.Now()
-		finalText = polisher.Polish(rawText)
+		finalText, polishStatus = polisher.PolishDetailed(rawText)
 		polishMs = time.Since(tPolish).Milliseconds()
+		if strings.TrimSpace(finalText) == "" {
+			finalText = rawText
+			polishStatus = "empty_fallback"
+		}
 	}
 
-	if err := inj.Inject(finalText); err != nil {
-		log.Printf("Inject failed: %v", err)
+	notifier.OnInjecting()
+
+	var target kwin.WindowTarget
+	if captureCh != nil {
+		select {
+		case target = <-captureCh:
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+
+	focusStatus := "disabled"
+	focusApp := target.ResourceClass
+	if restoreFocus {
+		if target.WindowID != "" {
+			var curCls string
+			focusStatus, curCls = kwin.RestoreActiveWindow(target.WindowID)
+			if curCls != "" {
+				focusApp = curCls
+			}
+			if focusStatus == "restored" {
+				// Allow KWin a brief moment to deliver wl_keyboard.enter to the restored window
+				time.Sleep(80 * time.Millisecond)
+			}
+		} else {
+			focusStatus = "no_target"
+		}
+	}
+
+	var modWaitMs int64
+	if listener != nil {
+		tMod := time.Now()
+		rem, released := listener.WaitModifiersReleased(400 * time.Millisecond)
+		modWaitMs = time.Since(tMod).Milliseconds()
+		if !released {
+			logger.Warnf("[sid=%d] Modifiers still held before paste after %dms: %v", sid, modWaitMs, rem)
+		} else if modWaitMs > 0 {
+			logger.Infof("[sid=%d] Waited %dms for modifier release before paste", sid, modWaitMs)
+		}
+	}
+
+	targetInfo := fmt.Sprintf("%s focus=%s app=%s", kwin.QueryFocusDiagnostic(), focusStatus, focusApp)
+	injStats, err := inj.InjectWithStats(finalText)
+	if err != nil {
+		logger.Errorf("[sid=%d] Inject failed (asr=%dms polish=%dms[%s] %s): %v",
+			sid, asrMs, polishMs, polishStatus, targetInfo, err)
 		notifier.OnError("上屏失败", err.Error())
 		return
 	}
 
 	totalMs := time.Since(t0).Milliseconds()
-	a.mu.Lock()
-	logTranscript := a.cfg.Logging.LogTranscript
-	a.mu.Unlock()
 	if logTranscript {
-		logger.Debugf("[%dms = ASR %dms + Polish %dms] %q -> %q", totalMs, asrMs, polishMs, rawText, finalText)
+		logger.Debugf("[sid=%d] Done total=%dms (asr=%dms polish=%dms[%s] mod_wait=%dms inject=%dms[backup=%dms(%s) wl_copy=%dms paste_delay=%dms ydotool=%dms restore_delay=%dms]) %s %q -> %q",
+			sid, totalMs, asrMs, polishMs, polishStatus, modWaitMs,
+			injStats.TotalMs, injStats.ReadClipMs, injStats.BackupStatus, injStats.WriteClipMs,
+			injStats.PasteDelayMs, injStats.YdotoolMs, injStats.RestoreDelayMs, targetInfo, rawText, finalText)
 	} else {
-		logger.Infof("[%dms = ASR %dms + Polish %dms] len=%d->%d", totalMs, asrMs, polishMs, len([]rune(rawText)), len([]rune(finalText)))
+		logger.Infof("[sid=%d] Done total=%dms (asr=%dms polish=%dms[%s] mod_wait=%dms inject=%dms[backup=%dms(%s) wl_copy=%dms paste_delay=%dms ydotool=%dms restore_delay=%dms]) %s len=%d->%d",
+			sid, totalMs, asrMs, polishMs, polishStatus, modWaitMs,
+			injStats.TotalMs, injStats.ReadClipMs, injStats.BackupStatus, injStats.WriteClipMs,
+			injStats.PasteDelayMs, injStats.YdotoolMs, injStats.RestoreDelayMs, targetInfo,
+			len([]rune(rawText)), len([]rune(finalText)))
 	}
 	notifier.OnDone(FormatPreviewText(finalText, 36))
 	a.maybeRecycleASR()
@@ -396,11 +551,11 @@ func (a *VoiceTypeApp) maybeRecycleASR() {
 	asr.TrimMemory()
 
 	if err := newAsr.Load(); err != nil {
-		log.Printf("Recycle ASR reload failed: %v", err)
+		logger.Errorf("Recycle ASR reload failed: %v", err)
 	}
 	if newPreview != nil && newPreview != newAsr {
 		if err := newPreview.Load(); err != nil {
-			log.Printf("Recycle preview ASR reload failed: %v", err)
+			logger.Warnf("Recycle preview ASR reload failed: %v", err)
 		}
 	}
 	logger.Infof("Recycled ASR recognizer (RSS %d MB > %d MB limit) -> now %d MB", beforeMB, maxMB, currentRSSMB())
@@ -422,6 +577,14 @@ func (a *VoiceTypeApp) closeRecognizers() {
 }
 
 func (a *VoiceTypeApp) Run() error {
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	logger.Infof("Starting voice-type (engine=%s preview=%s hotkey=%s/%s min_dur=%.2fs paste=%s paste_delay=%dms restore=%t restore_delay=%dms notify=%s polish=%t log_level=%s log_transcript=%t)",
+		cfg.Asr.Engine, cfg.Asr.PreviewEngine, cfg.Hotkey.Key, cfg.Hotkey.Mode, cfg.Hotkey.MinDurationSec,
+		cfg.Injector.PasteShortcut, cfg.Injector.PasteDelayMs, cfg.Injector.RestoreClipboard, cfg.Injector.RestoreDelayMs,
+		cfg.Notify.Mode, cfg.Polish.Enabled, cfg.Logging.Level, cfg.Logging.LogTranscript)
+
 	if missing := a.injector.CheckDependencies(); len(missing) > 0 {
 		return fmt.Errorf("missing system tools: %s", strings.Join(missing, ", "))
 	}
@@ -437,7 +600,7 @@ func (a *VoiceTypeApp) Run() error {
 
 	if a.previewAsr != nil && a.previewAsr != a.asr {
 		if err := a.previewAsr.Load(); err != nil {
-			log.Printf("Preview ASR load failed (disabling preview): %v", err)
+			logger.Warnf("Preview ASR load failed (disabling preview): %v", err)
 			a.mu.Lock()
 			a.previewAsr = nil
 			a.mu.Unlock()
@@ -457,11 +620,11 @@ func (a *VoiceTypeApp) Run() error {
 			if l != nil {
 				l.SetEnabled(enabled)
 			}
-			log.Printf("Voice input enabled=%v", enabled)
+			logger.Infof("Voice input enabled=%v", enabled)
 		},
 		OnTogglePolish: func(enabled bool) {
 			a.polishEnabled.Store(enabled)
-			log.Printf("AI polish enabled=%v", enabled)
+			logger.Infof("AI polish enabled=%v", enabled)
 		},
 		OnOpenSettings: func() {
 			settingsweb.Open(a.cfgPath, a.Reload)
@@ -471,7 +634,7 @@ func (a *VoiceTypeApp) Run() error {
 		},
 	})
 	if err != nil {
-		log.Printf("System tray disabled: %v", err)
+		logger.Warnf("System tray disabled: %v", err)
 	} else {
 		a.tray = tr
 		defer tr.Close()
@@ -514,7 +677,7 @@ func (a *VoiceTypeApp) Run() error {
 func (a *VoiceTypeApp) Reload() {
 	cfg, err := config.Load(a.cfgPath)
 	if err != nil {
-		log.Printf("Reload config failed: %v", err)
+		logger.Errorf("Reload config failed: %v", err)
 		return
 	}
 	a.mu.Lock()
@@ -572,7 +735,7 @@ func (a *VoiceTypeApp) Reload() {
 	if newPreviewAsr != nil && newPreviewAsr != newAsr {
 		go func() {
 			if err := newPreviewAsr.Load(); err != nil {
-				log.Printf("Reload preview ASR failed: %v", err)
+				logger.Warnf("Reload preview ASR failed: %v", err)
 			}
 		}()
 	}
@@ -584,7 +747,7 @@ func (a *VoiceTypeApp) Reload() {
 	if tr != nil {
 		tr.UpdateState(a.enabled.Load(), cfg.Polish.Enabled, cfg.Hotkey.Key)
 	}
-	log.Printf("Reloaded config from %s", a.cfgPath)
+	logger.Infof("Reloaded config from %s", a.cfgPath)
 }
 
 func OpenSettingsWindow(cfgPath string) {

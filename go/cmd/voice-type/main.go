@@ -17,6 +17,7 @@ import (
 	"voice-type/internal/config"
 	"voice-type/internal/hotkey"
 	"voice-type/internal/injector"
+	"voice-type/internal/logger"
 	"voice-type/internal/modeldl"
 	"voice-type/internal/polish"
 	"voice-type/internal/service"
@@ -76,9 +77,19 @@ func printUsage() {
 }
 
 func cmdRun(cfgPath string) int {
+	logPath, logErr := logger.InitFileLogging("")
+	if logErr == nil {
+		defer logger.Close()
+	}
+
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		log.Fatalf("Load config failed: %v", err)
+	}
+	if logErr != nil {
+		logger.Warnf("Persistent log file unavailable (%v); logging to stderr/journald only", logErr)
+	} else {
+		logger.Infof("Logging to stderr and %s", logPath)
 	}
 	application := app.New(cfgPath, cfg)
 
@@ -202,6 +213,17 @@ func cmdDoctor(cfgPath string) int {
 	} else {
 		fmt.Println("  LLM polish server: DISABLED")
 	}
+
+	if py, err := exec.LookPath("python3"); err == nil {
+		if err := exec.Command(py, "-c", "import gi; gi.require_version('Gtk','3.0'); gi.require_version('GtkLayerShell','0.1'); from gi.repository import GtkLayerShell").Run(); err == nil {
+			fmt.Println("  HUD backend      : OK (GTK3 + GtkLayerShell)")
+		} else if err := exec.Command(py, "-c", "import gi; gi.require_version('Gtk','4.0'); from gi.repository import Gtk").Run(); err == nil {
+			fmt.Println("  HUD backend      : FALLBACK (GTK4 without layer-shell)")
+		} else {
+			fmt.Println("  HUD backend      : UNAVAILABLE (sound/notify fallback)")
+		}
+	}
+	fmt.Printf("  Log file         : %s\n", logger.LogFilePath())
 
 	if ok {
 		return 0

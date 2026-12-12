@@ -30,12 +30,14 @@ var (
 type savePayload struct {
 	HotkeyKey        string   `json:"hotkey_key"`
 	HotkeyMode       string   `json:"hotkey_mode"`
+	RequireTextInput bool     `json:"require_text_input"`
 	AsrEngine        string   `json:"asr_engine"`
 	AsrPreviewEngine string   `json:"asr_preview_engine"`
 	AsrLanguage      string   `json:"asr_language"`
 	MaxRSSMB         int      `json:"max_rss_mb"`
 	PasteShortcut    string   `json:"paste_shortcut"`
 	RestoreClipboard bool     `json:"restore_clipboard"`
+	RestoreFocus     bool     `json:"restore_focus"`
 	NotifyMode       string   `json:"notify_mode"`
 	HudBottomPercent float64  `json:"hud_bottom_percent"`
 	PolishEnabled    bool     `json:"polish_enabled"`
@@ -148,6 +150,7 @@ func Open(cfgPath string, onReload func()) {
 		if p.HotkeyMode != "" {
 			cfg.Hotkey.Mode = p.HotkeyMode
 		}
+		cfg.Hotkey.RequireTextInput = p.RequireTextInput
 		if p.AsrEngine != "" && p.AsrEngine != cfg.Asr.Engine {
 			cfg.Asr.Engine = p.AsrEngine
 			cfg.Asr.ModelDir = config.DefaultModelDirForEngine(p.AsrEngine)
@@ -172,6 +175,7 @@ func Open(cfgPath string, onReload func()) {
 			cfg.Injector.PasteShortcut = p.PasteShortcut
 		}
 		cfg.Injector.RestoreClipboard = p.RestoreClipboard
+		cfg.Injector.RestoreFocus = p.RestoreFocus
 		cfg.Notify.Enabled = p.NotifyMode != "off"
 		if p.NotifyMode != "" {
 			cfg.Notify.Mode = p.NotifyMode

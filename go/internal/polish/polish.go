@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,12 +59,19 @@ func BuildSystemPrompt(cfg config.PolishConfig) string {
 	return base + "\n" + strings.Join(extras, "\n")
 }
 
-var thinkTagRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
+var (
+	thinkTagRe         = regexp.MustCompile(`(?s)<think>.*?</think>`)
+	unclosedThinkTagRe = regexp.MustCompile(`(?s)<think>.*$`)
+)
 
-func SanitizePolishedOutput(rawText, outputText string) string {
-	cleaned := strings.TrimSpace(thinkTagRe.ReplaceAllString(outputText, ""))
+func sanitizePolishedOutputWithStatus(rawText, outputText string) (string, string) {
+	cleaned := thinkTagRe.ReplaceAllString(outputText, "")
+	if strings.Contains(cleaned, "<think>") {
+		cleaned = unclosedThinkTagRe.ReplaceAllString(cleaned, "")
+	}
+	cleaned = strings.TrimSpace(cleaned)
 	if cleaned == "" {
-		return rawText
+		return rawText, "empty_after_strip"
 	}
 	runes := []rune(cleaned)
 	if len(runes) >= 2 {
@@ -73,7 +81,7 @@ func SanitizePolishedOutput(rawText, outputText string) string {
 		}
 	}
 	if cleaned == "" {
-		return rawText
+		return rawText, "empty_after_strip"
 	}
 	maxAllowed := len([]rune(rawText))*2 + 25
 	if maxAllowed < 40 {
@@ -81,9 +89,17 @@ func SanitizePolishedOutput(rawText, outputText string) string {
 	}
 	if len([]rune(cleaned)) > maxAllowed {
 		logger.Warnf("Polished output looks expanded (%d -> %d chars); falling back to raw ASR.", len([]rune(rawText)), len([]rune(cleaned)))
-		return rawText
+		return rawText, "expanded_fallback"
 	}
-	return cleaned
+	if cleaned == rawText {
+		return cleaned, "unchanged"
+	}
+	return cleaned, "ok"
+}
+
+func SanitizePolishedOutput(rawText, outputText string) string {
+	res, _ := sanitizePolishedOutputWithStatus(rawText, outputText)
+	return res
 }
 
 type DoubaoPolisher struct {
@@ -120,6 +136,7 @@ func (p *DoubaoPolisher) ResolveModel() string {
 
 	req, err := http.NewRequest(http.MethodGet, p.baseURL()+"/models", nil)
 	if err != nil {
+		logger.Debugf("LLM model discovery request error: %v", err)
 		return ""
 	}
 	if p.cfg.APIKey != "" {
@@ -128,10 +145,12 @@ func (p *DoubaoPolisher) ResolveModel() string {
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
+		logger.Debugf("LLM server unreachable at %s: %v", p.baseURL(), err)
 		return ""
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		logger.Warnf("LLM /models returned HTTP %d", resp.StatusCode)
 		return ""
 	}
 
@@ -141,6 +160,7 @@ func (p *DoubaoPolisher) ResolveModel() string {
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		logger.Warnf("LLM /models JSON decode failed: %v", err)
 		return ""
 	}
 	for _, item := range parsed.Data {
@@ -152,6 +172,7 @@ func (p *DoubaoPolisher) ResolveModel() string {
 			return item.ID
 		}
 	}
+	logger.Debugf("LLM /models returned 0 usable chat models")
 	return ""
 }
 
@@ -199,17 +220,23 @@ func SoftenMidPeriods(text string) string {
 }
 
 func (p *DoubaoPolisher) Polish(text string) string {
+	res, _ := p.PolishDetailed(text)
+	return res
+}
+
+func (p *DoubaoPolisher) PolishDetailed(text string) (string, string) {
 	raw := ApplyLocalRules(text, p.cfg.Replacements)
 	if raw == "" || !p.cfg.Enabled {
-		return raw
+		return raw, "disabled"
 	}
 	if len([]rune(raw)) < p.cfg.MinCharsForLLM {
-		return raw
+		return raw, "short_skip"
 	}
 
 	model := p.ResolveModel()
 	if model == "" {
-		return raw
+		logger.Warnf("LLM polish skipped (no model available at %s); falling back to raw ASR.", p.baseURL())
+		return raw, "no_model"
 	}
 
 	sysPrompt := BuildSystemPrompt(p.cfg)
@@ -234,7 +261,8 @@ func (p *DoubaoPolisher) Polish(text string) string {
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequest(http.MethodPost, p.baseURL()+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return raw
+		logger.Warnf("LLM polish request build failed (%v); falling back to raw ASR.", err)
+		return raw, "req_err"
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if p.cfg.APIKey != "" {
@@ -244,12 +272,12 @@ func (p *DoubaoPolisher) Polish(text string) string {
 	resp, err := p.client.Do(req)
 	if err != nil {
 		logger.Warnf("LLM polish failed (%v); falling back to raw ASR.", err)
-		return raw
+		return raw, "http_err"
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		logger.Warnf("LLM polish HTTP %d; falling back to raw ASR.", resp.StatusCode)
-		return raw
+		return raw, "http_" + strconv.Itoa(resp.StatusCode)
 	}
 
 	var parsed struct {
@@ -261,12 +289,13 @@ func (p *DoubaoPolisher) Polish(text string) string {
 		} `json:"choices"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil || len(parsed.Choices) == 0 {
-		return raw
+		logger.Warnf("LLM polish invalid response (%v, choices=%d); falling back to raw ASR.", err, len(parsed.Choices))
+		return raw, "decode_err"
 	}
 	content := parsed.Choices[0].Message.Content
 	if strings.TrimSpace(content) == "" {
 		logger.Warnf("LLM polish returned empty content (finish_reason=%s); falling back to raw ASR.", parsed.Choices[0].FinishReason)
-		return raw
+		return raw, "empty_resp"
 	}
-	return SanitizePolishedOutput(raw, content)
+	return sanitizePolishedOutputWithStatus(raw, content)
 }

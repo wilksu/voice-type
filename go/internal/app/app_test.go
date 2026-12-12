@@ -36,6 +36,18 @@ func TestHasSpeech(t *testing.T) {
 	if !HasSpeech(speech, sr) {
 		t.Fatalf("expected real speech frames to be accepted")
 	}
+
+	// Quiet 0.5s speech inside a 3.0s hold (overall RMS < 0.007, but active frames >= 0.012)
+	longQuiet := make([]float32, sr*3)
+	for i := range longQuiet {
+		longQuiet[i] = 0.001
+	}
+	for i := sr; i < sr+sr/2; i++ {
+		longQuiet[i] = 0.014
+	}
+	if !HasSpeech(longQuiet, sr) {
+		t.Fatalf("expected short quiet speech inside long hold to be accepted")
+	}
 }
 
 func TestFindPauseSplit(t *testing.T) {

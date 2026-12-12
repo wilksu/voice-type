@@ -1,13 +1,17 @@
 package audio
 
 import (
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"voice-type/internal/logger"
 )
 
 const (
@@ -19,15 +23,18 @@ type RecordedAudio struct {
 	Samples     []float32
 	SampleRate  int
 	DurationSec float64
+	ElapsedSec  float64
 }
 
 type PipeWireRecorder struct {
 	sampleRate int
+	opMu       sync.Mutex
 	mu         sync.Mutex
 	cmd        *exec.Cmd
 	buf        []byte
 	startedAt  time.Time
 	doneCh     chan struct{}
+	stderrTail string
 }
 
 func NewPipeWireRecorder(sampleRate int) *PipeWireRecorder {
@@ -38,6 +45,9 @@ func NewPipeWireRecorder(sampleRate int) *PipeWireRecorder {
 }
 
 func (r *PipeWireRecorder) Start() error {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -61,18 +71,38 @@ func (r *PipeWireRecorder) Start() error {
 	if err != nil {
 		return err
 	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 
 	r.cmd = cmd
 	r.buf = r.buf[:0]
+	r.stderrTail = ""
 	r.startedAt = time.Now()
 	doneCh := make(chan struct{})
 	r.doneCh = doneCh
 
+	go r.readStderr(stderr)
 	go r.readLoop(stdout, doneCh)
 	return nil
+}
+
+func (r *PipeWireRecorder) readStderr(stderr io.ReadCloser) {
+	scanner := bufio.NewScanner(stderr)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		r.mu.Lock()
+		r.stderrTail = line
+		r.mu.Unlock()
+		logger.Warnf("pw-record: %s", line)
+	}
 }
 
 func (r *PipeWireRecorder) readLoop(stdout io.ReadCloser, doneCh chan struct{}) {
@@ -91,7 +121,7 @@ func (r *PipeWireRecorder) readLoop(stdout io.ReadCloser, doneCh chan struct{}) 
 	}
 }
 
-func (r *PipeWireRecorder) bytesToAudio(raw []byte, fallback time.Duration) *RecordedAudio {
+func (r *PipeWireRecorder) bytesToAudio(raw []byte, elapsed time.Duration) *RecordedAudio {
 	usable := len(raw) - (len(raw) % 2)
 	if usable <= 0 {
 		return nil
@@ -104,12 +134,13 @@ func (r *PipeWireRecorder) bytesToAudio(raw []byte, fallback time.Duration) *Rec
 	}
 	dur := float64(count) / float64(r.sampleRate)
 	if dur <= 0 {
-		dur = fallback.Seconds()
+		dur = elapsed.Seconds()
 	}
 	return &RecordedAudio{
 		Samples:     samples,
 		SampleRate:  r.sampleRate,
 		DurationSec: dur,
+		ElapsedSec:  elapsed.Seconds(),
 	}
 }
 
@@ -154,6 +185,9 @@ func (r *PipeWireRecorder) SnapshotFrom(sampleOffset int) ([]float32, int) {
 }
 
 func (r *PipeWireRecorder) Stop() *RecordedAudio {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	r.mu.Lock()
 	cmd := r.cmd
 	doneCh := r.doneCh
@@ -166,6 +200,7 @@ func (r *PipeWireRecorder) Stop() *RecordedAudio {
 		return nil
 	}
 
+	var waitErr error
 	if cmd.Process != nil {
 		// Drain trailing PipeWire buffer (~80ms) so the last syllable isn't clipped
 		time.Sleep(80 * time.Millisecond)
@@ -173,10 +208,10 @@ func (r *PipeWireRecorder) Stop() *RecordedAudio {
 		waitDone := make(chan error, 1)
 		go func() { waitDone <- cmd.Wait() }()
 		select {
-		case <-waitDone:
+		case waitErr = <-waitDone:
 		case <-time.After(1500 * time.Millisecond):
 			_ = cmd.Process.Kill()
-			<-waitDone
+			waitErr = <-waitDone
 		}
 	}
 	if doneCh != nil {
@@ -190,7 +225,12 @@ func (r *PipeWireRecorder) Stop() *RecordedAudio {
 	raw := make([]byte, len(r.buf))
 	copy(raw, r.buf)
 	r.buf = r.buf[:0]
+	stderrTail := r.stderrTail
 	r.mu.Unlock()
 
-	return r.bytesToAudio(raw, time.Since(startedAt))
+	elapsed := time.Since(startedAt)
+	if len(raw) < 2 {
+		logger.Warnf("pw-record produced 0 samples (elapsed=%.2fs, wait_err=%v, stderr=%q)", elapsed.Seconds(), waitErr, stderrTail)
+	}
+	return r.bytesToAudio(raw, elapsed)
 }

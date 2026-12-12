@@ -54,3 +54,23 @@ func TestPolisherFallbackOnClosedServer(t *testing.T) {
 		t.Fatalf("expected fallback %q, got %q", raw, got)
 	}
 }
+
+func TestSanitizeHandlesUnclosedThinkTag(t *testing.T) {
+	raw := "今天测试一下"
+	out := "<think>模型推理还没有结束"
+	if got := SanitizePolishedOutput(raw, out); got != raw {
+		t.Fatalf("expected fallback %q on unclosed think tag, got %q", raw, got)
+	}
+}
+
+func TestPolishDetailedStatuses(t *testing.T) {
+	p := NewDoubaoPolisher(config.PolishConfig{Enabled: false})
+	if got, status := p.PolishDetailed("测试文本"); got != "测试文本" || status != "disabled" {
+		t.Fatalf("unexpected disabled status: %q %q", got, status)
+	}
+
+	p2 := NewDoubaoPolisher(config.PolishConfig{Enabled: true, MinCharsForLLM: 10})
+	if got, status := p2.PolishDetailed("你好"); got != "你好" || status != "short_skip" {
+		t.Fatalf("unexpected short_skip status: %q %q", got, status)
+	}
+}
