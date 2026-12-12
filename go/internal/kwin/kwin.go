@@ -35,6 +35,16 @@ func detectScreenSize() (int, int) {
 	return 1920, 1080
 }
 
+// QueryFocusDiagnostic returns non-sensitive KWin active-client text-input status
+// via D-Bus for diagnostics, never logging window titles or typed content.
+func QueryFocusDiagnostic() string {
+	active, known := QueryActiveTextInput()
+	if !known {
+		return "kwin_text_input=n/a"
+	}
+	return fmt.Sprintf("kwin_text_input=%t", active)
+}
+
 // InstallRule writes/updates the [voice-type-hud] KWin rule in ~/.config/kwinrulesrc
 // and tells KWin to reconfigure via D-Bus.
 func InstallRule(bottomPercent float64) (string, error) {
@@ -76,6 +86,27 @@ func InstallRule(bottomPercent float64) (string, error) {
 	return fmt.Sprintf("%d,%d", x, y), nil
 }
 
+func parseCSVUnique(raw string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+func appendUnique(list []string, target string) []string {
+	if contains(list, target) {
+		return list
+	}
+	return append(list, target)
+}
+
 func upsertRuleINI(content string, x, y int) string {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	sections := make(map[string][]string)
@@ -96,37 +127,39 @@ func upsertRuleINI(content string, x, y int) string {
 		}
 	}
 
-	// Update [General] rules & count
+	// Update [General]: support both KWin 6 Order= and legacy KWin 5 count=/rules=
 	var existingRules []string
+	var existingOrder []string
+	hasOrderKey := false
 	var otherGeneral []string
 	for _, l := range sections["General"] {
-		if strings.HasPrefix(l, "rules=") {
-			raw := strings.TrimPrefix(l, "rules=")
-			for _, r := range strings.Split(raw, ",") {
-				r = strings.TrimSpace(r)
-				if r != "" {
-					existingRules = append(existingRules, r)
-				}
-			}
-		} else if !strings.HasPrefix(l, "count=") {
+		switch {
+		case strings.HasPrefix(l, "Order="):
+			hasOrderKey = true
+			existingOrder = parseCSVUnique(strings.TrimPrefix(l, "Order="))
+		case strings.HasPrefix(l, "rules="):
+			existingRules = parseCSVUnique(strings.TrimPrefix(l, "rules="))
+		case strings.HasPrefix(l, "count="):
+			// regenerated below
+		default:
 			otherGeneral = append(otherGeneral, l)
 		}
 	}
-	found := false
-	for _, r := range existingRules {
-		if r == ruleID {
-			found = true
-			break
-		}
-	}
-	if !found {
-		existingRules = append(existingRules, ruleID)
+
+	existingRules = appendUnique(existingRules, ruleID)
+	if hasOrderKey {
+		existingOrder = appendUnique(existingOrder, ruleID)
+	} else {
+		// Include Order= for KWin 6 while preserving legacy rules=/count= compatibility
+		existingOrder = append([]string(nil), existingRules...)
 	}
 
-	generalLines := append([]string{
+	generalLines := []string{
+		"Order=" + strings.Join(existingOrder, ","),
 		fmt.Sprintf("count=%d", len(existingRules)),
 		"rules=" + strings.Join(existingRules, ","),
-	}, otherGeneral...)
+	}
+	generalLines = append(generalLines, otherGeneral...)
 	sections["General"] = generalLines
 
 	if !contains(order, "General") {
@@ -144,6 +177,8 @@ func upsertRuleINI(content string, x, y int) string {
 		"aboverule=2",
 		"acceptfocus=false",
 		"acceptfocusrule=2",
+		"decorationpolicy=none",
+		"decorationpolicyrule=2",
 		"noborder=true",
 		"noborderrule=2",
 		"skiptaskbar=true",

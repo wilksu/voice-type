@@ -1,9 +1,10 @@
 package notify
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
-	"log"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"voice-type/internal/assets"
 	"voice-type/internal/config"
+	"voice-type/internal/logger"
 )
 
 var startSoundCandidates = []string{
@@ -23,9 +25,10 @@ var startSoundCandidates = []string{
 }
 
 type hudClient struct {
-	mu    sync.Mutex
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
+	bottomPercent float64
+	mu            sync.Mutex
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
 }
 
 func findHudScript() (string, string) {
@@ -33,10 +36,13 @@ func findHudScript() (string, string) {
 	if err != nil {
 		return "", ""
 	}
-	check := exec.Command(py, "-c", "import gi; gi.require_version('Gtk','4.0'); from gi.repository import Gtk")
-	if err := check.Run(); err != nil {
-		log.Printf("Python GTK4 not available (%v); falling back to sound-only feedback", err)
-		return "", ""
+	checkLayer := exec.Command(py, "-c", "import gi; gi.require_version('Gtk','3.0'); gi.require_version('GtkLayerShell','0.1'); from gi.repository import GtkLayerShell")
+	if err := checkLayer.Run(); err != nil {
+		checkGtk4 := exec.Command(py, "-c", "import gi; gi.require_version('Gtk','4.0'); from gi.repository import Gtk")
+		if err2 := checkGtk4.Run(); err2 != nil {
+			logger.Warnf("Python GTK3+LayerShell and GTK4 unavailable (%v / %v); falling back to sound-only feedback", err, err2)
+			return "", ""
+		}
 	}
 	if script, err := assets.ScriptPath("hud.py"); err == nil {
 		return py, script
@@ -44,24 +50,49 @@ func findHudScript() (string, string) {
 	return "", ""
 }
 
-func newHudClient() *hudClient {
+func pipeHudLogs(r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "hud backend=") {
+			logger.Infof("%s", line)
+		} else {
+			logger.Warnf("HUD: %s", line)
+		}
+	}
+}
+
+func newHudClient(bottomPercent float64) *hudClient {
 	py, script := findHudScript()
 	if py == "" || script == "" {
-		log.Printf("GTK4 HUD script not found; falling back to quiet mode")
+		logger.Warnf("HUD script unavailable; falling back to quiet mode")
 		return nil
 	}
-	cmd := exec.Command(py, script)
+	if bottomPercent <= 0 {
+		bottomPercent = 12.0
+	}
+	cmd := exec.Command(py, script, fmt.Sprintf("--bottom-percent=%.1f", bottomPercent))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		log.Printf("Failed to open HUD stdin: %v", err)
+		logger.Warnf("Failed to open HUD stdin: %v", err)
 		return nil
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		logger.Warnf("Failed to open HUD stderr: %v", err)
 	}
 	if err := cmd.Start(); err != nil {
-		log.Printf("Failed to start GTK4 HUD: %v", err)
+		logger.Warnf("Failed to start HUD: %v", err)
 		return nil
 	}
-	return &hudClient{cmd: cmd, stdin: stdin}
+	if stderr != nil {
+		go pipeHudLogs(stderr)
+	}
+	return &hudClient{bottomPercent: bottomPercent, cmd: cmd, stdin: stdin}
 }
 
 func (h *hudClient) send(payload map[string]string) {
@@ -75,14 +106,14 @@ func (h *hudClient) send(payload map[string]string) {
 	}
 	b, _ := json.Marshal(payload)
 	if _, err := h.stdin.Write(append(b, '\n')); err != nil {
-		// HUD subprocess died; clean up and attempt one restart
+		logger.Warnf("HUD write failed (%v); restarting HUD subprocess", err)
 		_ = h.stdin.Close()
 		h.stdin = nil
 		if h.cmd != nil {
 			_ = h.cmd.Wait()
 			h.cmd = nil
 		}
-		if restarted := newHudClient(); restarted != nil {
+		if restarted := newHudClient(h.bottomPercent); restarted != nil {
 			h.cmd = restarted.cmd
 			h.stdin = restarted.stdin
 			_, _ = h.stdin.Write(append(b, '\n'))
@@ -155,7 +186,7 @@ func NewStatusNotifier(cfg config.NotifyConfig) *StatusNotifier {
 
 	var hud *hudClient
 	if mode == "hud" {
-		hud = newHudClient()
+		hud = newHudClient(cfg.HudBottomPercent)
 	}
 
 	var conn *dbus.Conn
@@ -264,6 +295,17 @@ func (n *StatusNotifier) OnProcessing() {
 		n.osdShow("document-edit", "识别与润色中...")
 	case "notify":
 		n.Show("识别与润色中...", "", 5000)
+	}
+}
+
+// OnInjecting hides floating HUD/OSD immediately before simulating paste keys so
+// fallback non-layer-shell overlays cannot hold focus or obscure the target input.
+func (n *StatusNotifier) OnInjecting() {
+	switch n.mode {
+	case "hud":
+		n.hud.hide()
+	case "osd":
+		n.osdHide()
 	}
 }
 
