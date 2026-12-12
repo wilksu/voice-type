@@ -58,7 +58,7 @@ func TestToggleModeStopsOnRelease(t *testing.T) {
 	l, err := NewEvdevListener(config.HotkeyConfig{
 		Key:  "KEY_RIGHTALT",
 		Mode: "toggle",
-	}, func() { starts.Add(1) }, func() { stops.Add(1) })
+	}, func() bool { starts.Add(1); return true }, func() { stops.Add(1) })
 	if err != nil {
 		t.Fatalf("NewEvdevListener failed: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestWaitModifiersReleased(t *testing.T) {
 	l, err := NewEvdevListener(config.HotkeyConfig{
 		Key:  "KEY_RIGHTALT",
 		Mode: "push_to_talk",
-	}, func() {}, func() {})
+	}, func() bool { return true }, func() {})
 	if err != nil {
 		t.Fatalf("NewEvdevListener failed: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestHotplugReconnectSamePath(t *testing.T) {
 	l, err := NewEvdevListener(config.HotkeyConfig{
 		Key:  "KEY_RIGHTALT",
 		Mode: "push_to_talk",
-	}, func() { starts.Add(1) }, func() { stops.Add(1) })
+	}, func() bool { starts.Add(1); return true }, func() { stops.Add(1) })
 	if err != nil {
 		t.Fatalf("NewEvdevListener failed: %v", err)
 	}
@@ -276,7 +276,7 @@ func TestDisconnectWhileHoldingPushToTalkStopsRecording(t *testing.T) {
 	l, err := NewEvdevListener(config.HotkeyConfig{
 		Key:  "KEY_RIGHTALT",
 		Mode: "push_to_talk",
-	}, func() { starts.Add(1) }, func() { stops.Add(1) })
+	}, func() bool { starts.Add(1); return true }, func() { stops.Add(1) })
 	if err != nil {
 		t.Fatalf("NewEvdevListener failed: %v", err)
 	}
@@ -321,17 +321,18 @@ func TestDisconnectWhileHoldingPushToTalkStopsRecording(t *testing.T) {
 	// If two devices hold the key simultaneously, disconnecting only one keeps recording active
 	l.processInputEvent(10, evKey, 100, 1)
 	l.processInputEvent(11, evKey, 100, 1)
-	if starts.Load() != 2 || stops.Load() != 1 {
-		t.Fatalf("expected starts=2 stops=1, got starts=%d stops=%d", starts.Load(), stops.Load())
-	}
+	waitUntil(t, 2*time.Second, "second session started", func() bool {
+		return starts.Load() == 2 && stops.Load() == 1
+	})
 	l.clearDeviceHeld(10)
+	time.Sleep(30 * time.Millisecond)
 	if stops.Load() != 1 {
 		t.Fatalf("expected recording to remain active while another device holds hotkey, got stops=%d", stops.Load())
 	}
 	l.clearDeviceHeld(11)
-	if stops.Load() != 2 || len(l.HeldKeys()) != 0 {
-		t.Fatalf("expected stop once last holding device detached, got stops=%d held=%v", stops.Load(), l.HeldKeys())
-	}
+	waitUntil(t, 2*time.Second, "stop once last holding device detached", func() bool {
+		return stops.Load() == 2 && len(l.HeldKeys()) == 0
+	})
 
 	l.Stop()
 	select {
@@ -376,7 +377,7 @@ func TestIgnoredDeviceCachedAndRetriedOnAttrib(t *testing.T) {
 	l, err := NewEvdevListener(config.HotkeyConfig{
 		Key:  "KEY_RIGHTALT",
 		Mode: "push_to_talk",
-	}, func() { starts.Add(1) }, func() { stops.Add(1) })
+	}, func() bool { starts.Add(1); return true }, func() { stops.Add(1) })
 	if err != nil {
 		t.Fatalf("NewEvdevListener failed: %v", err)
 	}
@@ -453,5 +454,54 @@ func TestIgnoredDeviceCachedAndRetriedOnAttrib(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for Run to stop")
+	}
+}
+
+func TestResolveKeycodeF13ToF24(t *testing.T) {
+	for i := 13; i <= 24; i++ {
+		name := "KEY_F" + string(rune('0'+i/10)) + string(rune('0'+i%10))
+		want := uint16(183 + (i - 13))
+		got, err := ResolveKeycode(name)
+		if err != nil || got != want {
+			t.Fatalf("ResolveKeycode(%q) = (%d, %v), want (%d, nil)", name, got, err, want)
+		}
+	}
+}
+
+func TestToggleModeRollsBackWhenStartFails(t *testing.T) {
+	var attempts atomic.Int32
+	var stops atomic.Int32
+	l, err := NewEvdevListener(config.HotkeyConfig{
+		Key:  "KEY_F13",
+		Mode: "toggle",
+	}, func() bool {
+		n := attempts.Add(1)
+		return n >= 2 // fail first attempt, succeed second
+	}, func() {
+		stops.Add(1)
+	})
+	if err != nil {
+		t.Fatalf("NewEvdevListener failed: %v", err)
+	}
+
+	// First press fails onStart -> isActive rolls back to false
+	l.processInputEvent(0, evKey, 183, 1)
+	l.processInputEvent(0, evKey, 183, 0)
+	if attempts.Load() != 1 || stops.Load() != 0 {
+		t.Fatalf("expected 1 failed start and 0 stops, got attempts=%d stops=%d", attempts.Load(), stops.Load())
+	}
+
+	// Second press retries onStart (instead of treating as stop) and succeeds
+	l.processInputEvent(0, evKey, 183, 1)
+	l.processInputEvent(0, evKey, 183, 0)
+	if attempts.Load() != 2 || stops.Load() != 0 {
+		t.Fatalf("expected second press to retry start cleanly, got attempts=%d stops=%d", attempts.Load(), stops.Load())
+	}
+
+	// Third press + release stops normally
+	l.processInputEvent(0, evKey, 183, 1)
+	l.processInputEvent(0, evKey, 183, 0)
+	if stops.Load() != 1 {
+		t.Fatalf("expected 1 stop on next toggle, got %d", stops.Load())
 	}
 }

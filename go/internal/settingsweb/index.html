@@ -114,6 +114,7 @@
   }
   .inline { display: flex; gap: 8px; align-items: center; }
   .inline > input, .inline > select { flex: 1; }
+  .hint { color: var(--muted); font-size: 12px; }
   button {
     background: #272832;
     color: var(--text);
@@ -185,13 +186,33 @@
   <div class="section">
     <div class="section-title">
       <span>基础功能与交互</span>
-      <span class="section-sub">快捷键 / 上屏 / 剪贴板 / 悬浮提示</span>
+      <span class="section-sub">快捷键 / 预录 / 剪贴板 / 悬浮提示</span>
     </div>
 
     <div class="row">
       <label>触发快捷键</label>
       <div class="inline">
         <input id="hotkeyKey" type="text" readonly />
+        <select id="hotkeyPreset" style="max-width:140px;">
+          <option value="">常用预设...</option>
+          <option value="KEY_RIGHTALT">右 Alt</option>
+          <option value="KEY_RIGHTCTRL">右 Ctrl</option>
+          <option value="KEY_CAPSLOCK">CapsLock</option>
+          <option value="KEY_PAUSE">Pause</option>
+          <option value="KEY_SCROLLLOCK">ScrollLock</option>
+          <option value="KEY_F13">F13 (鼠标映射推荐)</option>
+          <option value="KEY_F14">F14</option>
+          <option value="KEY_F15">F15</option>
+          <option value="KEY_F16">F16</option>
+          <option value="KEY_F17">F17</option>
+          <option value="KEY_F18">F18</option>
+          <option value="KEY_F19">F19</option>
+          <option value="KEY_F20">F20</option>
+          <option value="KEY_F21">F21</option>
+          <option value="KEY_F22">F22</option>
+          <option value="KEY_F23">F23</option>
+          <option value="KEY_F24">F24</option>
+        </select>
         <button id="recordBtn" type="button">录制快捷键</button>
       </div>
     </div>
@@ -205,6 +226,19 @@
     </div>
 
     <div class="row">
+      <label>首字预录缓冲 (ms)</label>
+      <div class="inline">
+        <input id="preRollMs" type="number" min="0" max="500" step="50" />
+        <span class="hint">0=按需开麦（不占蓝牙通话模式）；200=常驻预录防吞首字</span>
+      </div>
+    </div>
+
+    <div class="row">
+      <label>单次最长录音 (秒)</label>
+      <input id="maxDurationSec" type="number" min="10" max="600" step="5" />
+    </div>
+
+    <div class="row">
       <label>上屏粘贴方式</label>
       <select id="pasteShortcut">
         <option value="ctrl+v">Ctrl + V（通用应用）</option>
@@ -213,27 +247,21 @@
     </div>
 
     <div class="row">
+      <label>粘贴前等待 (ms)</label>
+      <input id="pasteDelayMs" type="number" min="0" max="500" step="10" />
+    </div>
+
+    <div class="row">
       <label>保护原剪贴板</label>
       <div class="inline">
         <input id="restoreClipboard" type="checkbox" style="width:auto;" />
-        <span style="color:var(--muted);font-size:13px;">上屏后自动恢复原本复制的内容</span>
+        <span style="color:var(--muted);font-size:13px;">上屏后自动恢复原本复制的内容（且防覆盖新复制内容）</span>
       </div>
     </div>
 
     <div class="row">
-      <label>仅在输入框内触发</label>
-      <div class="inline">
-        <input id="requireTextInput" type="checkbox" style="width:auto;" />
-        <span style="color:var(--muted);font-size:13px;">未检测到输入焦点时不启动录音（若终端/旧应用无法触发可关闭）</span>
-      </div>
-    </div>
-
-    <div class="row">
-      <label>自动切回原窗口</label>
-      <div class="inline">
-        <input id="restoreFocus" type="checkbox" style="width:auto;" />
-        <span style="color:var(--muted);font-size:13px;">识别期间若焦点被弹窗/其他窗口抢走，上屏前自动切回原窗口</span>
-      </div>
+      <label>剪贴板恢复延迟 (ms)</label>
+      <input id="restoreDelayMs" type="number" min="50" max="3000" step="50" />
     </div>
 
     <div class="row">
@@ -258,18 +286,13 @@
 
   <div class="section">
     <div class="section-title">
-      <span>语音识别与实时预览</span>
-      <span class="section-sub">缺失模型将自动回退到首个已安装模型</span>
+      <span>语音识别引擎</span>
+      <span class="section-sub">本地离线 INT8 模型</span>
     </div>
 
     <div class="row">
-      <label>最终识别引擎</label>
+      <label>识别引擎</label>
       <select id="asrEngine"></select>
-    </div>
-
-    <div class="row">
-      <label>实时预览引擎</label>
-      <select id="asrPreviewEngine"></select>
     </div>
 
     <div class="row">
@@ -282,8 +305,11 @@
     </div>
 
     <div class="row">
-      <label>内存回收阈值 (MB)</label>
-      <input id="maxRssMb" type="number" min="0" max="16384" step="128" placeholder="2560（超过后空闲自动释放，0 为不限制）" />
+      <label>闲置卸载 (秒)</label>
+      <div class="inline">
+        <input id="idleUnloadSec" type="number" min="0" max="86400" step="60" />
+        <span class="hint">0=常驻内存；如 600=闲置10分钟自动释放</span>
+      </div>
     </div>
   </div>
 
@@ -316,15 +342,23 @@
   <div class="col-stack">
   <div class="section">
     <div class="section-title">
-      <span>大模型润色与本地纠错</span>
+      <span>标点整理与大模型润色</span>
       <span class="section-sub">可选接入本地/云端 LLM 与 0ms 替换</span>
     </div>
 
     <div class="row">
-      <label>AI 长句润色</label>
+      <label>AI 润色与纠错</label>
       <div class="inline">
         <input id="polishEnabled" type="checkbox" style="width:auto;" />
-        <span style="color:var(--muted);font-size:13px;">启用大模型润色</span>
+        <span style="color:var(--muted);font-size:13px;">启用大模型纠错润色（不可达时自动冷却跳过）</span>
+      </div>
+    </div>
+
+    <div class="row">
+      <label>去除句尾句号</label>
+      <div class="inline">
+        <input id="stripTrailingPeriod" type="checkbox" style="width:auto;" />
+        <span style="color:var(--muted);font-size:13px;">自动剥离末尾多余陈述句号（保留问号/感叹号/省略号）</span>
       </div>
     </div>
 
@@ -352,7 +386,7 @@
 
     <div class="row">
       <label>润色最短字数</label>
-      <input id="minChars" type="number" min="1" max="50" value="10" />
+      <input id="minChars" type="number" min="1" max="50" value="4" />
     </div>
 
     <div class="row">
@@ -397,6 +431,7 @@
 
 <script>
 const DEFAULT_PROMPT = __DEFAULT_PROMPT__;
+const SESSION_TOKEN = __SESSION_TOKEN__;
 const CODE_MAP = {
   AltRight: "KEY_RIGHTALT",
   AltLeft: "KEY_LEFTALT",
@@ -416,12 +451,27 @@ const CODE_MAP = {
   ContextMenu: "KEY_MENU",
   F1: "KEY_F1", F2: "KEY_F2", F3: "KEY_F3", F4: "KEY_F4",
   F5: "KEY_F5", F6: "KEY_F6", F7: "KEY_F7", F8: "KEY_F8",
-  F9: "KEY_F9", F10: "KEY_F10", F11: "KEY_F11", F12: "KEY_F12"
+  F9: "KEY_F9", F10: "KEY_F10", F11: "KEY_F11", F12: "KEY_F12",
+  F13: "KEY_F13", F14: "KEY_F14", F15: "KEY_F15", F16: "KEY_F16",
+  F17: "KEY_F17", F18: "KEY_F18", F19: "KEY_F19", F20: "KEY_F20",
+  F21: "KEY_F21", F22: "KEY_F22", F23: "KEY_F23", F24: "KEY_F24"
 };
 const CONFLICT = new Set(["Escape", "Enter", "Space", "Tab", "Backspace", "MetaLeft", "MetaRight"]);
 
 const el = id => document.getElementById(id);
 let recording = false;
+
+function apiHeaders(extra) {
+  return Object.assign({"X-Session-Token": SESSION_TOKEN}, extra || {});
+}
+
+el("hotkeyPreset").addEventListener("change", () => {
+  const val = el("hotkeyPreset").value;
+  if (val) {
+    el("hotkeyKey").value = val;
+    el("status").textContent = "已选择快捷键: " + val;
+  }
+});
 
 el("hudBottom").addEventListener("input", () => {
   el("hudBottomVal").textContent = el("hudBottom").value + "%";
@@ -463,10 +513,11 @@ window.addEventListener("keydown", (e) => {
   const mapped = CODE_MAP[e.code];
   if (!mapped) {
     setRecording(false);
-    el("status").textContent = "⚠️ 建议使用 右Alt、右Ctrl、F8~F12、CapsLock 等功能键";
+    el("status").textContent = "⚠️ 建议使用 右Ctrl、F13~F24、F8~F12、CapsLock 等功能键";
     return;
   }
   el("hotkeyKey").value = mapped;
+  el("hotkeyPreset").value = mapped;
   setRecording(false);
   el("status").textContent = "已录制快捷键: " + mapped;
 }, true);
@@ -476,7 +527,7 @@ el("detectBtn").addEventListener("click", async () => {
   try {
     const res = await fetch("/api/models", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: apiHeaders({"Content-Type": "application/json"}),
       body: JSON.stringify({
         base_url: el("baseUrl").value.trim(),
         api_key: el("apiKey").value.trim()
@@ -506,27 +557,25 @@ document.querySelectorAll("#domainTags .tag-btn").forEach(btn => {
   btn.addEventListener("click", () => btn.classList.toggle("active"));
 });
 
-el("closeBtn").addEventListener("click", () => {
+el("closeBtn").addEventListener("click", async () => {
+  try {
+    await fetch("/api/close", {
+      method: "POST",
+      headers: apiHeaders()
+    });
+  } catch (_) {}
   window.open("", "_self");
   window.close();
   setTimeout(() => {
-    el("status").textContent = "若浏览器拦截自动关闭，请按 Ctrl+W 关闭此标签页";
+    el("status").textContent = "设置服务已关闭，请关闭此标签页";
   }, 150);
 });
 
-function populateEngineSelects(engines, selectedMain, selectedPreview) {
+function populateEngineSelect(engines, selectedMain) {
   const mainSel = el("asrEngine");
-  const prevSel = el("asrPreviewEngine");
   mainSel.innerHTML = "";
-  prevSel.innerHTML = "";
-
-  const offOpt = document.createElement("option");
-  offOpt.value = "off";
-  offOpt.textContent = "关闭实时预览";
-  prevSel.appendChild(offOpt);
 
   let firstInstalled = "";
-  let firstInstalledPreview = "off";
   (engines || []).forEach(item => {
     const tag = item.installed ? " [已就绪]" : " [未下载]";
     const opt = document.createElement("option");
@@ -537,22 +586,10 @@ function populateEngineSelects(engines, selectedMain, selectedPreview) {
     if (item.installed && !firstInstalled) {
       firstInstalled = item.id;
     }
-    if (item.supports_live_preview) {
-      const pOpt = document.createElement("option");
-      pOpt.value = item.id;
-      pOpt.textContent = item.display_name + tag;
-      pOpt.disabled = !item.installed;
-      prevSel.appendChild(pOpt);
-      if (item.installed && firstInstalledPreview === "off") {
-        firstInstalledPreview = item.id;
-      }
-    }
   });
 
   mainSel.value = selectedMain || firstInstalled;
   if (!mainSel.value && firstInstalled) mainSel.value = firstInstalled;
-  prevSel.value = selectedPreview || firstInstalledPreview;
-  if (!prevSel.value) prevSel.value = firstInstalledPreview;
 }
 
 el("saveBtn").addEventListener("click", async () => {
@@ -561,21 +598,23 @@ el("saveBtn").addEventListener("click", async () => {
   const payload = {
     hotkey_key: el("hotkeyKey").value.trim(),
     hotkey_mode: el("hotkeyMode").value,
-    require_text_input: el("requireTextInput").checked,
+    pre_roll_ms: Math.max(0, Math.min(500, Number(el("preRollMs").value) || 0)),
+    max_duration_sec: Math.max(10, Number(el("maxDurationSec").value) || 90),
     asr_engine: el("asrEngine").value,
-    asr_preview_engine: el("asrPreviewEngine").value,
     asr_language: el("asrLanguage").value,
-    max_rss_mb: Math.max(0, Number(el("maxRssMb").value) || 0),
+    idle_unload_sec: Math.max(0, Number(el("idleUnloadSec").value) || 0),
     paste_shortcut: el("pasteShortcut").value,
+    paste_delay_ms: Math.max(0, Number(el("pasteDelayMs").value) || 0),
     restore_clipboard: el("restoreClipboard").checked,
-    restore_focus: el("restoreFocus").checked,
+    restore_delay_ms: Math.max(0, Number(el("restoreDelayMs").value) || 0),
     notify_mode: el("notifyMode").value,
     hud_bottom_percent: Number(el("hudBottom").value),
     polish_enabled: el("polishEnabled").checked,
+    strip_trailing_period: el("stripTrailingPeriod").checked,
     base_url: el("baseUrl").value.trim(),
     api_key: el("apiKey").value.trim(),
     model: el("modelName").value.trim(),
-    min_chars_for_llm: Number(el("minChars").value) || 10,
+    min_chars_for_llm: Number(el("minChars").value) || 4,
     domains,
     glossary: el("glossary").value.trim(),
     replacements: el("replacements").value.trim(),
@@ -586,7 +625,7 @@ el("saveBtn").addEventListener("click", async () => {
   el("status").textContent = "正在保存...";
   const res = await fetch("/api/save", {
     method: "POST",
-    headers: {"Content-Type": "application/json"},
+    headers: apiHeaders({"Content-Type": "application/json"}),
     body: JSON.stringify(payload)
   });
   const data = await res.json();
@@ -594,30 +633,31 @@ el("saveBtn").addEventListener("click", async () => {
 });
 
 (async function init() {
-  const res = await fetch("/api/config");
+  const res = await fetch("/api/config", { headers: apiHeaders() });
   const cfg = await res.json();
-  el("hotkeyKey").value = cfg.hotkey.key || "KEY_RIGHTALT";
+  const hk = cfg.hotkey.key || "KEY_RIGHTALT";
+  el("hotkeyKey").value = hk;
+  el("hotkeyPreset").value = hk;
   el("hotkeyMode").value = cfg.hotkey.mode || "push_to_talk";
-  el("requireTextInput").checked = cfg.hotkey.require_text_input !== false;
-  populateEngineSelects(
-    cfg.engines,
-    cfg.asr && cfg.asr.engine,
-    cfg.asr && cfg.asr.preview_engine
-  );
+  el("preRollMs").value = typeof cfg.hotkey.pre_roll_ms === "number" ? cfg.hotkey.pre_roll_ms : 0;
+  el("maxDurationSec").value = cfg.hotkey.max_duration_sec || 90;
+  populateEngineSelect(cfg.engines, cfg.asr && cfg.asr.engine);
   el("asrLanguage").value = (cfg.asr && cfg.asr.language) || "auto";
-  el("maxRssMb").value = (cfg.asr && typeof cfg.asr.max_rss_mb === "number") ? cfg.asr.max_rss_mb : 2560;
+  el("idleUnloadSec").value = (cfg.asr && typeof cfg.asr.idle_unload_sec === "number") ? cfg.asr.idle_unload_sec : 0;
   el("pasteShortcut").value = cfg.injector.paste_shortcut || "ctrl+v";
+  el("pasteDelayMs").value = typeof cfg.injector.paste_delay_ms === "number" ? cfg.injector.paste_delay_ms : 40;
   el("restoreClipboard").checked = !!cfg.injector.restore_clipboard;
-  el("restoreFocus").checked = cfg.injector.restore_focus !== false;
+  el("restoreDelayMs").value = typeof cfg.injector.restore_delay_ms === "number" ? cfg.injector.restore_delay_ms : 350;
   el("notifyMode").value = cfg.notify.mode || "hud";
   const pct = cfg.notify.hud_bottom_percent || 12;
   el("hudBottom").value = pct;
   el("hudBottomVal").textContent = pct + "%";
   el("polishEnabled").checked = !!cfg.polish.enabled;
+  el("stripTrailingPeriod").checked = cfg.polish.strip_trailing_period !== false;
   el("baseUrl").value = cfg.polish.base_url || "http://127.0.0.1:1234/v1";
   el("apiKey").value = cfg.polish.api_key || "";
   el("modelName").value = cfg.polish.model || "";
-  el("minChars").value = cfg.polish.min_chars_for_llm || 10;
+  el("minChars").value = cfg.polish.min_chars_for_llm || 4;
   const activeDomains = new Set(cfg.polish.domains || []);
   document.querySelectorAll("#domainTags .tag-btn").forEach(btn => {
     btn.classList.toggle("active", activeDomains.has(btn.dataset.domain));

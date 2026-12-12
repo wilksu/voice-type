@@ -5,8 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-
-	"voice-type/internal/kwin"
 )
 
 const ServiceName = "voice-type.service"
@@ -33,9 +31,6 @@ func Install() error {
 	if err != nil {
 		return err
 	}
-
-	// Ensure KWin HUD rule is installed too (pure Go)
-	_, _ = kwin.InstallRule(12.0)
 
 	unit := fmt.Sprintf(`[Unit]
 Description=voice-type local bilingual voice input daemon

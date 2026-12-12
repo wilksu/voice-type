@@ -1,51 +1,38 @@
 package config
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
 const (
 	DefaultConfigRel          = ".config/voice-type/config.json"
-	DefaultFireRedModelRel    = ".local/share/voice-type/models/sherpa-onnx-fire-red-asr-large-zh_en-2025-02-16"
 	DefaultSenseVoiceModelRel = ".local/share/voice-type/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-	DefaultParaformerModelRel = ".local/share/voice-type/models/sherpa-onnx-paraformer-zh-2024-03-09"
 	DefaultQwen3ASRModelRel   = ".local/share/voice-type/models/sherpa-onnx-qwen3-asr-0.6B-int8"
-	DefaultWhisperModelRel    = ".local/share/voice-type/models/whisper"
-	DefaultModelRel           = DefaultFireRedModelRel
+	DefaultModelRel           = DefaultSenseVoiceModelRel
 )
 
 type HotkeyConfig struct {
-	Key              string  `json:"key"`
-	Mode             string  `json:"mode"`
-	MinDurationSec   float64 `json:"min_duration_sec"`
-	RequireTextInput bool    `json:"require_text_input"`
+	Key            string  `json:"key"`
+	Mode           string  `json:"mode"`
+	MinDurationSec float64 `json:"min_duration_sec"`
+	MaxDurationSec float64 `json:"max_duration_sec"`
+	PreRollMs      int     `json:"pre_roll_ms"`
 }
 
 type AsrConfig struct {
-	Engine          string `json:"engine"` // "qwen3-asr" | "sensevoice" | "whisper" | "firered" | "paraformer"
-	ModelDir        string `json:"model_dir"`
-	PreviewEngine   string `json:"preview_engine,omitempty"` // "off" | "sensevoice" | "qwen3-asr" | "paraformer"
-	PreviewModelDir string `json:"preview_model_dir,omitempty"`
-	NumThreads      int    `json:"num_threads"`
-	Language        string `json:"language"`
-	UseITN          bool   `json:"use_itn"`
-	UseInt8         bool   `json:"use_int8"`
-	MaxRSSMB        int    `json:"max_rss_mb"` // Auto-recycle ASR recognizer when idle above this RSS (0 = disabled)
-}
-
-func (a AsrConfig) PreviewConfig() AsrConfig {
-	p := a
-	p.Engine = a.PreviewEngine
-	if a.PreviewModelDir != "" {
-		p.ModelDir = a.PreviewModelDir
-	} else {
-		p.ModelDir = DefaultModelDirForEngine(a.PreviewEngine)
-	}
-	return p
+	Engine        string `json:"engine"` // "sensevoice" | "qwen3-asr"
+	ModelDir      string `json:"model_dir"`
+	NumThreads    int    `json:"num_threads"` // 0 = auto (adaptive to CPU cores & RAM)
+	Language      string `json:"language"`
+	UseITN        bool   `json:"use_itn"`
+	UseInt8       bool   `json:"use_int8"`
+	IdleUnloadSec int    `json:"idle_unload_sec"` // Unload idle ASR model after N seconds (0 = keep loaded)
 }
 
 func DefaultModelDirForEngine(engine string) string {
@@ -57,17 +44,18 @@ func (a AsrConfig) ResolvedModelDir() string {
 }
 
 type PolishConfig struct {
-	Enabled        bool     `json:"enabled"`
-	BaseURL        string   `json:"base_url"`
-	APIKey         string   `json:"api_key"`
-	Model          string   `json:"model"`
-	TimeoutSec     float64  `json:"timeout_sec"`
-	MinCharsForLLM int      `json:"min_chars_for_llm"`
-	Temperature    float64  `json:"temperature"`
-	Domains        []string `json:"domains,omitempty"`
-	Glossary       string   `json:"glossary,omitempty"`
-	Replacements   string   `json:"replacements,omitempty"`
-	SystemPrompt   string   `json:"system_prompt,omitempty"`
+	Enabled             bool     `json:"enabled"`
+	StripTrailingPeriod bool     `json:"strip_trailing_period"`
+	BaseURL             string   `json:"base_url"`
+	APIKey              string   `json:"api_key"`
+	Model               string   `json:"model"`
+	TimeoutSec          float64  `json:"timeout_sec"`
+	MinCharsForLLM      int      `json:"min_chars_for_llm"`
+	Temperature         float64  `json:"temperature"`
+	Domains             []string `json:"domains,omitempty"`
+	Glossary            string   `json:"glossary,omitempty"`
+	Replacements        string   `json:"replacements,omitempty"`
+	SystemPrompt        string   `json:"system_prompt,omitempty"`
 }
 
 type InjectorConfig struct {
@@ -75,7 +63,6 @@ type InjectorConfig struct {
 	PasteDelayMs     int    `json:"paste_delay_ms"`
 	RestoreClipboard bool   `json:"restore_clipboard"`
 	RestoreDelayMs   int    `json:"restore_delay_ms"`
-	RestoreFocus     bool   `json:"restore_focus"`
 }
 
 type NotifyConfig struct {
@@ -98,51 +85,125 @@ type AppConfig struct {
 	Logging  LoggingConfig  `json:"logging"`
 }
 
-func defaultThreads() int {
-	n := runtime.NumCPU() / 2
-	if n < 4 {
-		return 4
+func totalSystemRAMMiB() uint64 {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0
 	}
-	if n > 8 {
-		return 8
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0
+		}
+		kb, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0
+		}
+		return kb / 1024
 	}
-	return n
+	return 0
+}
+
+// AdaptiveThreads selects a bounded ONNX thread count based on logical CPUs
+// and total system RAM so low-memory machines avoid excessive thread arenas.
+func AdaptiveThreads(numCPU int, totalRAMMiB uint64) int {
+	if numCPU <= 1 {
+		return 1
+	}
+	threads := numCPU / 2
+	if threads < 2 {
+		threads = 2
+	}
+	if threads > 8 {
+		threads = 8
+	}
+	if totalRAMMiB > 0 {
+		var ramCap int
+		switch {
+		case totalRAMMiB <= 4096:
+			ramCap = 2
+		case totalRAMMiB <= 8192:
+			ramCap = 4
+		case totalRAMMiB <= 16384:
+			ramCap = 6
+		default:
+			ramCap = 8
+		}
+		if threads > ramCap {
+			threads = ramCap
+		}
+	}
+	if threads > numCPU {
+		threads = numCPU
+	}
+	if threads < 1 {
+		return 1
+	}
+	return threads
+}
+
+// ResolveNumThreads returns the effective ASR thread count, resolving 0/negative
+// values adaptively and clamping explicit values to available logical CPUs.
+func ResolveNumThreads(configured, numCPU int, totalRAMMiB uint64) int {
+	if configured <= 0 {
+		return AdaptiveThreads(numCPU, totalRAMMiB)
+	}
+	if numCPU < 1 {
+		numCPU = 1
+	}
+	if configured > numCPU {
+		return numCPU
+	}
+	return configured
+}
+
+// EffectiveNumThreads returns the runtime thread count for this ASR config.
+func (a AsrConfig) EffectiveNumThreads() int {
+	return ResolveNumThreads(a.NumThreads, runtime.NumCPU(), totalSystemRAMMiB())
 }
 
 func DefaultConfig() AppConfig {
 	return AppConfig{
 		Hotkey: HotkeyConfig{
-			Key:              "KEY_RIGHTALT",
-			Mode:             "push_to_talk",
-			MinDurationSec:   0.3,
-			RequireTextInput: true,
+			Key:            "KEY_RIGHTALT",
+			Mode:           "push_to_talk",
+			MinDurationSec: 0.25,
+			MaxDurationSec: 90,
+			PreRollMs:      0,
 		},
 		Asr: AsrConfig{
-			Engine:     "firered",
-			ModelDir:   "~/" + DefaultFireRedModelRel,
-			NumThreads: defaultThreads(),
-			Language:   "auto",
-			UseITN:     true,
-			UseInt8:    true,
-			MaxRSSMB:   2560,
+			Engine:        "sensevoice",
+			ModelDir:      "~/" + DefaultSenseVoiceModelRel,
+			NumThreads:    0,
+			Language:      "auto",
+			UseITN:        true,
+			UseInt8:       true,
+			IdleUnloadSec: 600,
 		},
 		Polish: PolishConfig{
-			Enabled:        true,
-			BaseURL:        "http://127.0.0.1:1234/v1",
-			APIKey:         "lm-studio",
-			Model:          "",
-			TimeoutSec:     6.0,
-			MinCharsForLLM: 10,
-			Temperature:    0.1,
-			Domains:        []string{"it", "office"},
-			Replacements:   "够语言=Go语言, 购语言=Go语言, 过语言=Go语言, 构编程语言=Go语言, 技术战=技术栈",
+			Enabled:             true,
+			StripTrailingPeriod: true,
+			BaseURL:             "http://127.0.0.1:1234/v1",
+			APIKey:              "lm-studio",
+			Model:               "",
+			TimeoutSec:          3.0,
+			MinCharsForLLM:      4,
+			Temperature:         0.1,
+			Domains:             []string{"it", "office"},
+			Replacements:        "够语言=Go语言, 购语言=Go语言, 技术战=技术栈",
 		},
 		Injector: InjectorConfig{
 			PasteShortcut:    "ctrl+v",
-			PasteDelayMs:     100,
+			PasteDelayMs:     40,
 			RestoreClipboard: true,
-			RestoreDelayMs:   750,
-			RestoreFocus:     true,
+			RestoreDelayMs:   350,
 		},
 		Notify: NotifyConfig{
 			Enabled:          true,
@@ -173,17 +234,30 @@ func ExpandHome(p string) string {
 	return p
 }
 
+func ResolveConfigPath(path string) string {
+	if path != "" {
+		return ExpandHome(path)
+	}
+	return DefaultConfigPath()
+}
+
+func ClampPreRollMs(ms int) int {
+	if ms < 0 {
+		return 0
+	}
+	if ms > 500 {
+		return 500
+	}
+	return ms
+}
+
 func Load(path string) (AppConfig, error) {
 	cfg := DefaultConfig()
-	target := DefaultConfigPath()
-	if path != "" {
-		target = ExpandHome(path)
-	}
+	target := ResolveConfigPath(path)
 
 	data, err := os.ReadFile(target)
 	if err != nil {
 		if os.IsNotExist(err) {
-			NormalizeAvailableEngines(&cfg.Asr)
 			return cfg, nil
 		}
 		return cfg, err
@@ -201,8 +275,30 @@ func Load(path string) (AppConfig, error) {
 	if cfg.Asr.ModelDir == "" {
 		cfg.Asr.ModelDir = DefaultModelDirForEngine(cfg.Asr.Engine)
 	}
-	if cfg.Asr.NumThreads <= 4 && defaultThreads() > 4 {
-		cfg.Asr.NumThreads = defaultThreads()
+	if cfg.Asr.NumThreads < 0 {
+		cfg.Asr.NumThreads = 0
+	}
+	if cfg.Asr.IdleUnloadSec < 0 {
+		cfg.Asr.IdleUnloadSec = 0
+	}
+	if cfg.Hotkey.MinDurationSec <= 0 {
+		cfg.Hotkey.MinDurationSec = 0.25
+	}
+	if cfg.Hotkey.MaxDurationSec <= 0 {
+		cfg.Hotkey.MaxDurationSec = 90
+	}
+	cfg.Hotkey.PreRollMs = ClampPreRollMs(cfg.Hotkey.PreRollMs)
+	if cfg.Polish.TimeoutSec <= 0 {
+		cfg.Polish.TimeoutSec = 3.0
+	}
+	if cfg.Polish.MinCharsForLLM <= 0 {
+		cfg.Polish.MinCharsForLLM = 4
+	}
+	if cfg.Injector.PasteDelayMs < 0 {
+		cfg.Injector.PasteDelayMs = 0
+	}
+	if cfg.Injector.RestoreDelayMs < 0 {
+		cfg.Injector.RestoreDelayMs = 0
 	}
 	if cfg.Notify.Mode == "" {
 		cfg.Notify.Mode = "hud"
@@ -213,29 +309,49 @@ func Load(path string) (AppConfig, error) {
 	if cfg.Logging.Level == "" {
 		cfg.Logging.Level = "info"
 	}
-	NormalizeAvailableEngines(&cfg.Asr)
 	return cfg, nil
 }
 
-func SaveDefault(path string, overwrite bool) (string, error) {
-	target := DefaultConfigPath()
-	if path != "" {
-		target = ExpandHome(path)
+func Save(path string, cfg AppConfig) error {
+	target := ResolveConfigPath(path)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
 	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".config-*.tmp")
+	if err != nil {
+		return os.WriteFile(target, data, 0o644)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, target)
+}
+
+func SaveDefault(path string, overwrite bool) (string, error) {
+	target := ResolveConfigPath(path)
 	if !overwrite {
 		if _, err := os.Stat(target); err == nil {
 			return target, nil
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", err
-	}
-	data, err := json.MarshalIndent(DefaultConfig(), "", "  ")
-	if err != nil {
-		return "", err
-	}
-	data = append(data, '\n')
-	if err := os.WriteFile(target, data, 0o644); err != nil {
+	if err := Save(target, DefaultConfig()); err != nil {
 		return "", err
 	}
 	return target, nil

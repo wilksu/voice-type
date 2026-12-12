@@ -12,25 +12,13 @@ import (
 
 const (
 	SenseVoiceModelName = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-	FireRedModelName    = "sherpa-onnx-fire-red-asr-large-zh_en-2025-02-16"
-	ParaformerModelName = "sherpa-onnx-paraformer-zh-2024-03-09"
 	Qwen3ASRModelName   = "sherpa-onnx-qwen3-asr-0.6B-int8"
-	WhisperModelDirName = "whisper"
-	WhisperModelFile    = "ggml-large-v3-turbo-q5_0.bin"
 
 	qwen3ModelScopeBase = "https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master"
 	qwen3HfMirrorBase   = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main"
 
 	senseVoiceModelScopeBase = "https://modelscope.cn/models/gomodels/sherpa/resolve/master/" + SenseVoiceModelName
 	senseVoiceHfMirrorBase   = "https://hf-mirror.com/csukuangfj/" + SenseVoiceModelName + "/resolve/main"
-
-	fireRedModelScopeBase = "https://modelscope.cn/models/csukuangfj/" + FireRedModelName + "/resolve/master"
-	fireRedHfMirrorBase   = "https://hf-mirror.com/csukuangfj/" + FireRedModelName + "/resolve/main"
-
-	paraformerHfMirrorBase = "https://hf-mirror.com/csukuangfj/" + ParaformerModelName + "/resolve/main"
-
-	whisperModelScopeBase = "https://modelscope.cn/models/timeless/whispercpp/resolve/master"
-	whisperHfMirrorBase   = "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main"
 )
 
 func DefaultModelsDir() string {
@@ -40,22 +28,13 @@ func DefaultModelsDir() string {
 
 func Download(engine, baseDir, source string, force bool) error {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "", "qwen3-asr":
-		return downloadQwen3ASR(baseDir, source, force)
-	case "firered":
-		return downloadSet(baseDir, FireRedModelName, fireRedModelScopeBase, fireRedHfMirrorBase, source, force,
-			"encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt")
-	case "sensevoice":
+	case "", "sensevoice":
 		return downloadSet(baseDir, SenseVoiceModelName, senseVoiceModelScopeBase, senseVoiceHfMirrorBase, source, force,
 			"model.int8.onnx", "tokens.txt")
-	case "paraformer":
-		return downloadSet(baseDir, ParaformerModelName, paraformerHfMirrorBase, paraformerHfMirrorBase, source, force,
-			"model.int8.onnx", "tokens.txt")
-	case "whisper":
-		return downloadSet(baseDir, WhisperModelDirName, whisperModelScopeBase, whisperHfMirrorBase, source, force,
-			WhisperModelFile)
+	case "qwen3-asr":
+		return downloadQwen3ASR(baseDir, source, force)
 	default:
-		return fmt.Errorf("unsupported download engine %q (supported: qwen3-asr, sensevoice, whisper, firered, paraformer)", engine)
+		return fmt.Errorf("unsupported download engine %q (supported: sensevoice, qwen3-asr)", engine)
 	}
 }
 

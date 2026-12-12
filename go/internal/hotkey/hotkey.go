@@ -58,6 +58,18 @@ var keyCodes = map[string]uint16{
 	"KEY_LEFTMETA":   125,
 	"KEY_RIGHTMETA":  126,
 	"KEY_MENU":       127,
+	"KEY_F13":        183,
+	"KEY_F14":        184,
+	"KEY_F15":        185,
+	"KEY_F16":        186,
+	"KEY_F17":        187,
+	"KEY_F18":        188,
+	"KEY_F19":        189,
+	"KEY_F20":        190,
+	"KEY_F21":        191,
+	"KEY_F22":        192,
+	"KEY_F23":        193,
+	"KEY_F24":        194,
 }
 
 var trackedModifiers = map[uint16]string{
@@ -220,7 +232,7 @@ type activeDevice struct {
 type EvdevListener struct {
 	cfg        config.HotkeyConfig
 	targetCode uint16
-	onStart    func()
+	onStart    func() bool
 	onStop     func()
 
 	mu             sync.Mutex
@@ -232,12 +244,14 @@ type EvdevListener struct {
 	nextDevIdx     int
 	heldByDev      map[int]map[uint16]bool
 	releaseCh      chan struct{}
+	actionCh       chan bool
+	asyncDispatch  bool
 	discoverDir    string
 	rescanInterval time.Duration
 	probeDevice    deviceProbeFunc
 }
 
-func NewEvdevListener(cfg config.HotkeyConfig, onStart, onStop func()) (*EvdevListener, error) {
+func NewEvdevListener(cfg config.HotkeyConfig, onStart func() bool, onStop func()) (*EvdevListener, error) {
 	code, err := ResolveKeycode(cfg.Key)
 	if err != nil {
 		return nil, err
@@ -271,6 +285,14 @@ func (l *EvdevListener) SetEnabled(enabled bool) {
 func (l *EvdevListener) SetMode(mode string) {
 	l.mu.Lock()
 	l.cfg.Mode = mode
+	l.isActive = false
+	l.toggleStopping = false
+	l.mu.Unlock()
+}
+
+// ResetActive clears the active recording state (e.g. when start fails or max duration hits).
+func (l *EvdevListener) ResetActive() {
+	l.mu.Lock()
 	l.isActive = false
 	l.toggleStopping = false
 	l.mu.Unlock()
@@ -536,16 +558,68 @@ func (l *EvdevListener) watchInotify(dir string, rescanCh chan struct{}) {
 	}
 }
 
+func (l *EvdevListener) runAction(isStart bool) {
+	if isStart {
+		if l.onStart != nil && !l.onStart() {
+			l.ResetActive()
+		}
+		return
+	}
+	if l.onStop != nil {
+		l.onStop()
+	}
+}
+
+func (l *EvdevListener) dispatchAction(isStart bool) {
+	l.mu.Lock()
+	async := l.asyncDispatch
+	ch := l.actionCh
+	l.mu.Unlock()
+
+	if !async || ch == nil {
+		l.runAction(isStart)
+		return
+	}
+	select {
+	case ch <- isStart:
+	case <-l.stopCh:
+	default:
+	}
+}
+
 func (l *EvdevListener) Run() error {
 	ignored := make(map[string]deviceIdentity)
 	rescanCh := make(chan struct{}, 1)
+	actionCh := make(chan bool, 16)
+	dispDone := make(chan struct{})
 	var wg sync.WaitGroup
+
+	l.mu.Lock()
+	l.actionCh = actionCh
+	l.asyncDispatch = true
+	l.mu.Unlock()
 
 	initialNames := l.scanAndAttach(ignored, true, &wg, rescanCh)
 	if len(initialNames) == 0 {
+		l.mu.Lock()
+		l.asyncDispatch = false
+		l.actionCh = nil
+		l.mu.Unlock()
 		return fmt.Errorf("no readable keyboard devices under /dev/input/event*")
 	}
 	logger.Infof("Listening for %s (mode=%s) on %d device(s): %s", l.cfg.Key, l.cfg.Mode, len(initialNames), strings.Join(initialNames, ", "))
+
+	go func() {
+		defer close(dispDone)
+		for {
+			select {
+			case <-l.stopCh:
+				return
+			case isStart := <-actionCh:
+				l.runAction(isStart)
+			}
+		}
+	}()
 
 	wg.Add(1)
 	go func() {
@@ -564,6 +638,7 @@ func (l *EvdevListener) Run() error {
 		select {
 		case <-l.stopCh:
 			wg.Wait()
+			<-dispDone
 			return nil
 		case <-rescanCh:
 			l.scanAndAttach(ignored, false, &wg, rescanCh)
@@ -607,7 +682,7 @@ func (l *EvdevListener) clearDeviceHeld(devIdx int) {
 	l.mu.Unlock()
 
 	if shouldStop {
-		l.onStop()
+		l.dispatchAction(false)
 	}
 }
 
@@ -735,7 +810,7 @@ func (l *EvdevListener) handleKeyEvent(value int32) {
 				l.isActive = true
 				l.toggleStopping = false
 				l.mu.Unlock()
-				l.onStart()
+				l.dispatchAction(true)
 				return
 			}
 			l.toggleStopping = true
@@ -746,7 +821,7 @@ func (l *EvdevListener) handleKeyEvent(value int32) {
 			l.isActive = false
 			l.toggleStopping = false
 			l.mu.Unlock()
-			l.onStop()
+			l.dispatchAction(false)
 			return
 		}
 		l.mu.Unlock()
@@ -757,13 +832,13 @@ func (l *EvdevListener) handleKeyEvent(value int32) {
 	if value == 1 && !l.isActive {
 		l.isActive = true
 		l.mu.Unlock()
-		l.onStart()
+		l.dispatchAction(true)
 		return
 	}
 	if value == 0 && l.isActive {
 		l.isActive = false
 		l.mu.Unlock()
-		l.onStop()
+		l.dispatchAction(false)
 		return
 	}
 	l.mu.Unlock()
