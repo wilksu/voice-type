@@ -1,24 +1,28 @@
 package hotkey
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 
 	"voice-type/internal/config"
+	"voice-type/internal/logger"
 )
 
 const (
 	evKey     = 0x01
 	keyMax    = 0x2ff
 	evIOCGBit = 0x20
+	evIOCGName = 0x06
 )
 
 var keyCodes = map[string]uint16{
@@ -56,6 +60,17 @@ var keyCodes = map[string]uint16{
 	"KEY_MENU":       127,
 }
 
+var trackedModifiers = map[uint16]string{
+	29:  "KEY_LEFTCTRL",
+	42:  "KEY_LEFTSHIFT",
+	54:  "KEY_RIGHTSHIFT",
+	56:  "KEY_LEFTALT",
+	97:  "KEY_RIGHTCTRL",
+	100: "KEY_RIGHTALT",
+	125: "KEY_LEFTMETA",
+	126: "KEY_RIGHTMETA",
+}
+
 type inputEvent struct {
 	Sec   int64
 	Usec  int64
@@ -78,6 +93,83 @@ func ResolveKeycode(name string) (uint16, error) {
 
 func ioctlEviocgbit(ev, length uintptr) uintptr {
 	return (2 << 30) | (length << 16) | ('E' << 8) | (evIOCGBit + ev)
+}
+
+func ioctlEviocgname(length uintptr) uintptr {
+	return (2 << 30) | (length << 16) | ('E' << 8) | evIOCGName
+}
+
+func ReadDeviceName(fd int) string {
+	var buf [256]byte
+	r1, _, errno := unix.Syscall(
+		unix.SYS_IOCTL,
+		uintptr(fd),
+		ioctlEviocgname(uintptr(len(buf))),
+		uintptr(unsafe.Pointer(&buf[0])),
+	)
+	if errno != 0 {
+		return ""
+	}
+	n := int(r1)
+	if n <= 0 || n > len(buf) {
+		n = len(buf)
+	}
+	b := buf[:n]
+	if idx := bytes.IndexByte(b, 0); idx >= 0 {
+		b = b[:idx]
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func isVirtualFeedbackDevice(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "ydotool")
+}
+
+type deviceIdentity struct {
+	dev  uint64
+	ino  uint64
+	rdev uint64
+}
+
+func statDeviceIdentity(path string) (deviceIdentity, bool) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return deviceIdentity{}, false
+	}
+	return deviceIdentity{
+		dev:  uint64(st.Dev),
+		ino:  uint64(st.Ino),
+		rdev: uint64(st.Rdev),
+	}, true
+}
+
+func fileDeviceIdentity(f *os.File) (deviceIdentity, bool) {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return deviceIdentity{}, false
+	}
+	return deviceIdentity{
+		dev:  uint64(st.Dev),
+		ino:  uint64(st.Ino),
+		rdev: uint64(st.Rdev),
+	}, true
+}
+
+type deviceProbeFunc func(path string, target uint16) (f *os.File, name string, id deviceIdentity, supported bool, err error)
+
+func defaultProbeDevice(path string, target uint16) (*os.File, string, deviceIdentity, bool, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, "", deviceIdentity{}, false, err
+	}
+	id, _ := fileDeviceIdentity(f)
+	name := ReadDeviceName(int(f.Fd()))
+	if isVirtualFeedbackDevice(name) || !deviceSupportsKey(int(f.Fd()), target) {
+		_ = f.Close()
+		return nil, name, id, false, nil
+	}
+	return f, name, id, true, nil
 }
 
 func deviceSupportsKey(fd int, target uint16) bool {
@@ -107,19 +199,22 @@ func deviceSupportsKey(fd int, target uint16) bool {
 
 func FindKeyboardDevices(target uint16) []*os.File {
 	paths, _ := filepath.Glob("/dev/input/event*")
+	sort.Strings(paths)
 	var files []*os.File
 	for _, p := range paths {
-		f, err := os.OpenFile(p, os.O_RDONLY, 0)
-		if err != nil {
+		f, _, _, supported, err := defaultProbeDevice(p, target)
+		if err != nil || !supported || f == nil {
 			continue
 		}
-		if deviceSupportsKey(int(f.Fd()), target) {
-			files = append(files, f)
-		} else {
-			_ = f.Close()
-		}
+		files = append(files, f)
 	}
 	return files
+}
+
+type activeDevice struct {
+	path string
+	id   deviceIdentity
+	name string
 }
 
 type EvdevListener struct {
@@ -128,11 +223,18 @@ type EvdevListener struct {
 	onStart    func()
 	onStop     func()
 
-	mu       sync.Mutex
-	isActive bool
-	enabled  bool
-	stopCh   chan struct{}
-	files    []*os.File
+	mu             sync.Mutex
+	isActive       bool
+	toggleStopping bool
+	enabled        bool
+	stopCh         chan struct{}
+	activeDevs     map[int]activeDevice
+	nextDevIdx     int
+	heldByDev      map[int]map[uint16]bool
+	releaseCh      chan struct{}
+	discoverDir    string
+	rescanInterval time.Duration
+	probeDevice    deviceProbeFunc
 }
 
 func NewEvdevListener(cfg config.HotkeyConfig, onStart, onStop func()) (*EvdevListener, error) {
@@ -141,18 +243,28 @@ func NewEvdevListener(cfg config.HotkeyConfig, onStart, onStop func()) (*EvdevLi
 		return nil, err
 	}
 	return &EvdevListener{
-		cfg:        cfg,
-		targetCode: code,
-		onStart:    onStart,
-		onStop:     onStop,
-		enabled:    true,
-		stopCh:     make(chan struct{}),
+		cfg:            cfg,
+		targetCode:     code,
+		onStart:        onStart,
+		onStop:         onStop,
+		enabled:        true,
+		stopCh:         make(chan struct{}),
+		activeDevs:     make(map[int]activeDevice),
+		heldByDev:      make(map[int]map[uint16]bool),
+		releaseCh:      make(chan struct{}),
+		discoverDir:    "/dev/input",
+		rescanInterval: 2 * time.Second,
+		probeDevice:    defaultProbeDevice,
 	}, nil
 }
 
 func (l *EvdevListener) SetEnabled(enabled bool) {
 	l.mu.Lock()
 	l.enabled = enabled
+	if !enabled {
+		l.isActive = false
+		l.toggleStopping = false
+	}
 	l.mu.Unlock()
 }
 
@@ -160,40 +272,305 @@ func (l *EvdevListener) SetMode(mode string) {
 	l.mu.Lock()
 	l.cfg.Mode = mode
 	l.isActive = false
+	l.toggleStopping = false
 	l.mu.Unlock()
 }
 
+func (l *EvdevListener) keyLabel(code uint16) string {
+	if name, ok := trackedModifiers[code]; ok {
+		return name
+	}
+	if code == l.targetCode {
+		return l.cfg.Key
+	}
+	return fmt.Sprintf("KEY_%d", code)
+}
+
+func (l *EvdevListener) notifyReleaseLocked() {
+	close(l.releaseCh)
+	l.releaseCh = make(chan struct{})
+}
+
+func (l *EvdevListener) heldKeysLocked() []string {
+	seen := make(map[string]bool)
+	for _, m := range l.heldByDev {
+		for code := range m {
+			seen[l.keyLabel(code)] = true
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// HeldKeys returns any tracked modifier keys or target hotkey currently held down.
+func (l *EvdevListener) HeldKeys() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.heldKeysLocked()
+}
+
+// WaitModifiersReleased waits up to timeout for the hotkey and modifier keys
+// (Ctrl/Shift/Alt/Meta) to be physically released before injecting Ctrl+V.
+func (l *EvdevListener) WaitModifiersReleased(timeout time.Duration) ([]string, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		l.mu.Lock()
+		held := l.heldKeysLocked()
+		ch := l.releaseCh
+		l.mu.Unlock()
+		if len(held) == 0 {
+			return nil, true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return held, false
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-ch:
+			timer.Stop()
+		case <-l.stopCh:
+			timer.Stop()
+			return held, false
+		case <-timer.C:
+			l.mu.Lock()
+			held = l.heldKeysLocked()
+			l.mu.Unlock()
+			return held, len(held) == 0
+		}
+	}
+}
+
+func (l *EvdevListener) scanAndAttach(ignored map[string]deviceIdentity, initial bool, wg *sync.WaitGroup, rescanCh chan struct{}) []string {
+	dir := l.discoverDir
+	if dir == "" {
+		dir = "/dev/input"
+	}
+	probe := l.probeDevice
+	if probe == nil {
+		probe = defaultProbeDevice
+	}
+
+	paths, _ := filepath.Glob(filepath.Join(dir, "event*"))
+	sort.Strings(paths)
+
+	present := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		present[p] = true
+	}
+	for p := range ignored {
+		if !present[p] {
+			delete(ignored, p)
+		}
+	}
+
+	var attachedNames []string
+	for _, p := range paths {
+		select {
+		case <-l.stopCh:
+			return attachedNames
+		default:
+		}
+
+		id, ok := statDeviceIdentity(p)
+		if !ok {
+			continue
+		}
+
+		l.mu.Lock()
+		alreadyActive := false
+		for _, entry := range l.activeDevs {
+			if entry.path == p && entry.id == id {
+				alreadyActive = true
+				break
+			}
+		}
+		l.mu.Unlock()
+		if alreadyActive {
+			continue
+		}
+
+		if ignID, ok := ignored[p]; ok && ignID == id {
+			continue
+		}
+
+		f, name, fdID, supported, err := probe(p, l.targetCode)
+		if err != nil {
+			if f != nil {
+				_ = f.Close()
+			}
+			continue
+		}
+		effectiveID := fdID
+		if effectiveID == (deviceIdentity{}) {
+			effectiveID = id
+		}
+		if !supported || f == nil {
+			if f != nil {
+				_ = f.Close()
+			}
+			ignored[p] = effectiveID
+			continue
+		}
+
+		if name == "" {
+			name = "unknown"
+		}
+		_ = unix.SetNonblock(int(f.Fd()), true)
+
+		l.mu.Lock()
+		dup := false
+		for _, entry := range l.activeDevs {
+			if entry.path == p && entry.id == effectiveID {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			l.mu.Unlock()
+			_ = f.Close()
+			continue
+		}
+		devIdx := l.nextDevIdx
+		l.nextDevIdx++
+		l.activeDevs[devIdx] = activeDevice{path: p, id: effectiveID, name: name}
+		l.mu.Unlock()
+
+		delete(ignored, p)
+		label := fmt.Sprintf("%s(%s)", filepath.Base(p), name)
+		attachedNames = append(attachedNames, label)
+		if !initial {
+			logger.Infof("Evdev device attached for %s: %s", l.cfg.Key, label)
+		}
+
+		wg.Add(1)
+		go func(idx int, dev *os.File, devPath, devName string) {
+			defer wg.Done()
+			l.readDevice(idx, dev, devPath, devName, rescanCh)
+		}(devIdx, f, p, name)
+	}
+	return attachedNames
+}
+
+func (l *EvdevListener) watchInotify(dir string, rescanCh chan struct{}) {
+	if dir == "" {
+		dir = "/dev/input"
+	}
+	ifd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		logger.Debugf("Evdev inotify init failed (using periodic rescan): %v", err)
+		return
+	}
+	defer unix.Close(ifd)
+
+	_, err = unix.InotifyAddWatch(ifd, dir, unix.IN_CREATE|unix.IN_ATTRIB|unix.IN_MOVED_TO)
+	if err != nil {
+		logger.Debugf("Evdev inotify watch failed on %s (using periodic rescan): %v", dir, err)
+		return
+	}
+
+	buf := make([]byte, 4096)
+	fds := []unix.PollFd{{Fd: int32(ifd), Events: unix.POLLIN}}
+	for {
+		select {
+		case <-l.stopCh:
+			return
+		default:
+		}
+
+		n, err := unix.Poll(fds, 200)
+		if err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			logger.Debugf("Evdev inotify poll stopped on %s: %v", dir, err)
+			return
+		}
+		if n == 0 {
+			continue
+		}
+
+		trigger := false
+		for {
+			readN, readErr := unix.Read(ifd, buf)
+			if readErr == unix.EAGAIN || readErr == unix.EWOULDBLOCK {
+				break
+			}
+			if readErr != nil || readN <= 0 {
+				return
+			}
+			offset := 0
+			for offset+unix.SizeofInotifyEvent <= readN {
+				ev := (*unix.InotifyEvent)(unsafe.Pointer(&buf[offset]))
+				nameEnd := offset + unix.SizeofInotifyEvent + int(ev.Len)
+				if nameEnd > readN {
+					break
+				}
+				if (ev.Mask & unix.IN_Q_OVERFLOW) != 0 {
+					trigger = true
+				} else if ev.Len > 0 {
+					nameBytes := buf[offset+unix.SizeofInotifyEvent : nameEnd]
+					if idx := bytes.IndexByte(nameBytes, 0); idx >= 0 {
+						nameBytes = nameBytes[:idx]
+					}
+					if strings.HasPrefix(string(nameBytes), "event") {
+						trigger = true
+					}
+				}
+				offset = nameEnd
+			}
+		}
+		if trigger {
+			select {
+			case rescanCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
 func (l *EvdevListener) Run() error {
-	files := FindKeyboardDevices(l.targetCode)
-	if len(files) == 0 {
+	ignored := make(map[string]deviceIdentity)
+	rescanCh := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+
+	initialNames := l.scanAndAttach(ignored, true, &wg, rescanCh)
+	if len(initialNames) == 0 {
 		return fmt.Errorf("no readable keyboard devices under /dev/input/event*")
 	}
+	logger.Infof("Listening for %s (mode=%s) on %d device(s): %s", l.cfg.Key, l.cfg.Mode, len(initialNames), strings.Join(initialNames, ", "))
 
-	l.mu.Lock()
-	l.files = files
-	l.mu.Unlock()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		l.watchInotify(l.discoverDir, rescanCh)
+	}()
 
-	log.Printf("Listening for %s (mode=%s) on %d device(s)", l.cfg.Key, l.cfg.Mode, len(files))
-
-	for _, f := range files {
-		_ = unix.SetNonblock(int(f.Fd()), true)
+	interval := l.rescanInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
 	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
-	var wg sync.WaitGroup
-	for _, f := range files {
-		wg.Add(1)
-		go func(dev *os.File) {
-			defer wg.Done()
-			l.readDevice(dev)
-		}(f)
+	for {
+		select {
+		case <-l.stopCh:
+			wg.Wait()
+			return nil
+		case <-rescanCh:
+			l.scanAndAttach(ignored, false, &wg, rescanCh)
+		case <-ticker.C:
+			l.scanAndAttach(ignored, false, &wg, rescanCh)
+		}
 	}
-
-	<-l.stopCh
-	wg.Wait()
-	for _, f := range files {
-		_ = f.Close()
-	}
-	return nil
 }
 
 func (l *EvdevListener) Stop() {
@@ -204,10 +581,61 @@ func (l *EvdevListener) Stop() {
 	}
 }
 
-func (l *EvdevListener) readDevice(dev *os.File) {
+func (l *EvdevListener) clearDeviceHeld(devIdx int) {
+	l.mu.Lock()
+	wasHoldingTarget := false
+	if m := l.heldByDev[devIdx]; m != nil {
+		wasHoldingTarget = m[l.targetCode]
+	}
+	if len(l.heldByDev[devIdx]) > 0 {
+		delete(l.heldByDev, devIdx)
+		l.notifyReleaseLocked()
+	}
+	stillHoldingTarget := false
+	if wasHoldingTarget {
+		for _, m := range l.heldByDev {
+			if m[l.targetCode] {
+				stillHoldingTarget = true
+				break
+			}
+		}
+	}
+	shouldStop := wasHoldingTarget && !stillHoldingTarget && l.cfg.Mode != "toggle" && l.isActive
+	if shouldStop {
+		l.isActive = false
+	}
+	l.mu.Unlock()
+
+	if shouldStop {
+		l.onStop()
+	}
+}
+
+func (l *EvdevListener) readDevice(devIdx int, dev *os.File, path, name string, rescanCh chan struct{}) {
+	label := fmt.Sprintf("%s(%s)", filepath.Base(path), name)
+	defer func() {
+		_ = dev.Close()
+		l.mu.Lock()
+		delete(l.activeDevs, devIdx)
+		l.mu.Unlock()
+		l.clearDeviceHeld(devIdx)
+		select {
+		case <-l.stopCh:
+		default:
+			select {
+			case rescanCh <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
 	var ev inputEvent
 	buf := make([]byte, unsafe.Sizeof(ev))
-	fds := []unix.PollFd{{Fd: int32(dev.Fd()), Events: unix.POLLIN}}
+	// Call dev.Fd() once and re-apply O_NONBLOCK because (*os.File).Fd() switches
+	// pollable files (such as pipes in tests) back to blocking mode.
+	fd := int(dev.Fd())
+	_ = unix.SetNonblock(fd, true)
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 
 	for {
 		select {
@@ -221,30 +649,74 @@ func (l *EvdevListener) readDevice(dev *os.File) {
 			if err == unix.EINTR {
 				continue
 			}
+			logger.Warnf("Evdev device detached: %s (%v)", label, err)
 			return
 		}
 		if n == 0 {
 			continue
 		}
+		if (fds[0].Revents & unix.POLLNVAL) != 0 {
+			logger.Warnf("Evdev device detached: %s (POLLNVAL)", label)
+			return
+		}
 
 		for {
-			readN, readErr := unix.Read(int(dev.Fd()), buf)
+			readN, readErr := unix.Read(fd, buf)
 			if readErr == unix.EAGAIN || readErr == unix.EWOULDBLOCK {
+				if (fds[0].Revents & (unix.POLLERR | unix.POLLHUP)) != 0 {
+					logger.Warnf("Evdev device detached: %s", label)
+					return
+				}
 				break
 			}
 			if readErr != nil || readN < len(buf) {
+				if readErr != nil {
+					logger.Warnf("Evdev device detached: %s (%v)", label, readErr)
+				} else {
+					logger.Warnf("Evdev device detached: %s (EOF)", label)
+				}
 				return
 			}
 			ev.Type = binary.LittleEndian.Uint16(buf[16:18])
 			ev.Code = binary.LittleEndian.Uint16(buf[18:20])
 			ev.Value = int32(binary.LittleEndian.Uint32(buf[20:24]))
 
-			if ev.Type != evKey || ev.Code != l.targetCode {
-				continue
-			}
-			l.handleKeyEvent(ev.Value)
+			l.processInputEvent(devIdx, ev.Type, ev.Code, ev.Value)
 		}
 	}
+}
+
+func (l *EvdevListener) processInputEvent(devIdx int, evType, evCode uint16, value int32) {
+	if evType != evKey || value == 2 {
+		return
+	}
+
+	_, isMod := trackedModifiers[evCode]
+	if isMod || evCode == l.targetCode {
+		l.mu.Lock()
+		if value == 1 {
+			m := l.heldByDev[devIdx]
+			if m == nil {
+				m = make(map[uint16]bool)
+				l.heldByDev[devIdx] = m
+			}
+			m[evCode] = true
+		} else if value == 0 {
+			if m := l.heldByDev[devIdx]; m != nil && m[evCode] {
+				delete(m, evCode)
+				if len(m) == 0 {
+					delete(l.heldByDev, devIdx)
+				}
+				l.notifyReleaseLocked()
+			}
+		}
+		l.mu.Unlock()
+	}
+
+	if evCode != l.targetCode {
+		return
+	}
+	l.handleKeyEvent(value)
 }
 
 func (l *EvdevListener) handleKeyEvent(value int32) {
@@ -261,11 +733,18 @@ func (l *EvdevListener) handleKeyEvent(value int32) {
 		if value == 1 {
 			if !l.isActive {
 				l.isActive = true
+				l.toggleStopping = false
 				l.mu.Unlock()
 				l.onStart()
 				return
 			}
+			l.toggleStopping = true
+			l.mu.Unlock()
+			return
+		}
+		if value == 0 && l.isActive && l.toggleStopping {
 			l.isActive = false
+			l.toggleStopping = false
 			l.mu.Unlock()
 			l.onStop()
 			return
