@@ -158,7 +158,7 @@ voice-type settings                                           # 或在 config.js
 
 - **容器运行时**：`podman`（Fedora / Bazzite 推荐）或 `docker`
   - 推理镜像：`ghcr.io/ggml-org/llama.cpp:server-vulkan`（国内可用 `ghcr.nju.edu.cn/ggml-org/llama.cpp:server-vulkan`）
-- **GPU 设备**：宿主机可用的 Vulkan 设备 `/dev/dri`
+- **GPU 设备**：宿主机可用的 Vulkan 设备 `/dev/dri`（AMD / Intel 核显与独显免配即用；纯 NVIDIA 闭源驱动容器需另配 NVIDIA Container Toolkit / CDI 或改用 CUDA 镜像）
 - **GGUF 模型文件**（`voice-type download-model` 仅负责 ONNX，不下载 GGUF；请自行下载以下两个文件并放入专用目录 `~/.local/share/voice-type/models/qwen3-asr-1.7b-gguf/`）：
   - `Qwen3-ASR-1.7B-Q8_0.gguf`（主解码器权重，约 **2.0 GiB**）
   - `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`（音频编码投影文件，约 **339 MiB**，**缺一不可**）
@@ -236,7 +236,7 @@ docker compose -f deploy/asr-server/compose.yaml up -d
 ## 热词、标点与可选 AI 润色
 
 - **热词词库（`~/.config/voice-type/hotwords.txt`）**：
-  - 纯文本格式，**每行一个词**，`#` 开头为注释；最多生效前 **50** 个词，修改后免重启立即生效（对 `qwen3-asr`、`http-asr` 以及开启时的 AI 润色生效；`sensevoice` 不支持热词）。
+  - 纯文本格式，**每行一个词**，`#` 开头为注释；最多生效前 **50** 个词，修改后免重启立即生效（对 `qwen3-asr`、`http-asr` 以及开启时的 AI 润色生效；`sensevoice` 不支持热词；在本地 CPU `qwen3-asr` 0.6B 下建议保持词表精简，减少短句偶发回显）。
   - 支持在 Web 设置页直接编辑，或通过 CLI 管理：
 
 ```bash

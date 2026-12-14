@@ -255,7 +255,7 @@
       </div>
     </div>
 
-    <div class="row">
+    <div id="asrLanguageRow" class="row">
       <label>识别语言</label>
       <select id="asrLanguage">
         <option value="auto">自动检测（中英双语推荐）</option>
@@ -379,9 +379,14 @@ function toggleConditionalPanels() {
   const engine = el("asrEngine").value;
   const isHTTP = engine === "http-asr";
   const proto = el("httpProtocol").value;
+  const httpURL = el("httpBaseUrl").value.trim().replace(/\/+$/, "").toLowerCase();
+  const effectiveHTTPProto = (proto === "auto")
+    ? (httpURL.endsWith("/inference") ? "whisper" : (httpURL.endsWith("/audio/transcriptions") ? "openai" : "llama-chat"))
+    : proto;
   const hasHTTPAuth = el("httpModel").value.trim() !== "" || el("httpApiKey").value.trim() !== "";
   el("httpAsrFields").style.display = isHTTP ? "block" : "none";
   el("httpAuthFields").style.display = (isHTTP && (proto === "openai" || hasHTTPAuth)) ? "block" : "none";
+  el("asrLanguageRow").style.display = (isHTTP && effectiveHTTPProto === "llama-chat") ? "none" : "grid";
   el("idleUnloadRow").style.display = isHTTP ? "none" : "grid";
   el("hotwordsHint").textContent = engine === "sensevoice" ? "SenseVoice 不支持热词；Qwen3-ASR / HTTP ASR 生效" : "每行一个词";
   el("polishFields").style.display = el("polishEnabled").checked ? "block" : "none";
@@ -389,6 +394,7 @@ function toggleConditionalPanels() {
 
 el("asrEngine").addEventListener("change", toggleConditionalPanels);
 el("httpProtocol").addEventListener("change", toggleConditionalPanels);
+el("httpBaseUrl").addEventListener("input", toggleConditionalPanels);
 el("polishEnabled").addEventListener("change", toggleConditionalPanels);
 
 function bindSecretToggle(btnId, inputId) {
