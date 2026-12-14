@@ -226,7 +226,10 @@
     <div id="httpAsrFields" class="subpanel" style="display:none;">
       <div class="row">
         <label>HTTP 服务地址</label>
-        <input id="httpBaseUrl" type="text" placeholder="http://127.0.0.1:8178" />
+        <div class="inline">
+          <input id="httpBaseUrl" type="text" placeholder="http://127.0.0.1:8178" />
+          <button id="testHttpAsrBtn" type="button">测试</button>
+        </div>
       </div>
       <div class="row">
         <label>接口协议</label>
@@ -236,6 +239,19 @@
           <option value="openai">OpenAI (/v1/audio/transcriptions)</option>
           <option value="whisper">whisper-server (/inference)</option>
         </select>
+      </div>
+      <div id="httpAuthFields" style="display:none;">
+        <div class="row">
+          <label>模型名称</label>
+          <input id="httpModel" type="text" placeholder="例如 whisper-1 / FunAudioLLM/SenseVoiceSmall" />
+        </div>
+        <div class="row">
+          <label>API Key</label>
+          <div class="inline">
+            <input id="httpApiKey" type="password" placeholder="本地无鉴权服务可留空" />
+            <button id="toggleHttpKeyBtn" type="button">显示</button>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -267,7 +283,7 @@
 
     <div class="prompt-header">
       <label>热词词库 (hotwords.txt，零重启生效)</label>
-      <span class="hint">每行一个词</span>
+      <span class="hint" id="hotwordsHint">每行一个词</span>
     </div>
     <textarea id="hotwordsText" placeholder="每行一个常用专词或英文缩写，如：&#10;黑盒&#10;合入&#10;PR"></textarea>
   </div>
@@ -360,14 +376,31 @@ function apiHeaders(extra) {
 }
 
 function toggleConditionalPanels() {
-  const isHTTP = el("asrEngine").value === "http-asr";
+  const engine = el("asrEngine").value;
+  const isHTTP = engine === "http-asr";
+  const proto = el("httpProtocol").value;
+  const hasHTTPAuth = el("httpModel").value.trim() !== "" || el("httpApiKey").value.trim() !== "";
   el("httpAsrFields").style.display = isHTTP ? "block" : "none";
+  el("httpAuthFields").style.display = (isHTTP && (proto === "openai" || hasHTTPAuth)) ? "block" : "none";
   el("idleUnloadRow").style.display = isHTTP ? "none" : "grid";
+  el("hotwordsHint").textContent = engine === "sensevoice" ? "SenseVoice 不支持热词；Qwen3-ASR / HTTP ASR 生效" : "每行一个词";
   el("polishFields").style.display = el("polishEnabled").checked ? "block" : "none";
 }
 
 el("asrEngine").addEventListener("change", toggleConditionalPanels);
+el("httpProtocol").addEventListener("change", toggleConditionalPanels);
 el("polishEnabled").addEventListener("change", toggleConditionalPanels);
+
+function bindSecretToggle(btnId, inputId) {
+  el(btnId).addEventListener("click", () => {
+    const inp = el(inputId);
+    inp.type = inp.type === "password" ? "text" : "password";
+    el(btnId).textContent = inp.type === "password" ? "显示" : "隐藏";
+  });
+}
+
+bindSecretToggle("toggleHttpKeyBtn", "httpApiKey");
+bindSecretToggle("toggleKeyBtn", "apiKey");
 
 el("hotkeyPreset").addEventListener("change", () => {
   const val = el("hotkeyPreset").value;
@@ -377,10 +410,24 @@ el("hotkeyPreset").addEventListener("change", () => {
   }
 });
 
-el("toggleKeyBtn").addEventListener("click", () => {
-  const inp = el("apiKey");
-  inp.type = inp.type === "password" ? "text" : "password";
-  el("toggleKeyBtn").textContent = inp.type === "password" ? "显示" : "隐藏";
+el("testHttpAsrBtn").addEventListener("click", async () => {
+  el("status").textContent = "正在检测 HTTP ASR 连接...";
+  try {
+    const res = await fetch("/api/check-http-asr", {
+      method: "POST",
+      headers: apiHeaders({"Content-Type": "application/json"}),
+      body: JSON.stringify({
+        http_base_url: el("httpBaseUrl").value.trim(),
+        http_protocol: el("httpProtocol").value,
+        http_api_key: el("httpApiKey").value.trim()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "连接失败");
+    el("status").textContent = "✅ " + (data.message || "HTTP ASR 服务连接正常");
+  } catch (err) {
+    el("status").textContent = "❌ 连接失败: " + err.message;
+  }
 });
 
 el("resetPromptBtn").addEventListener("click", () => {
@@ -493,6 +540,8 @@ el("saveBtn").addEventListener("click", async () => {
     idle_unload_sec: Math.max(0, Number(el("idleUnloadSec").value) || 0),
     http_base_url: el("httpBaseUrl").value.trim(),
     http_protocol: el("httpProtocol").value,
+    http_model: el("httpModel").value.trim(),
+    http_api_key: el("httpApiKey").value.trim(),
     hotwords_text: el("hotwordsText").value,
     strip_trailing_period: el("stripTrailingPeriod").checked,
     polish_enabled: el("polishEnabled").checked,
@@ -527,6 +576,8 @@ el("saveBtn").addEventListener("click", async () => {
   el("idleUnloadSec").value = (cfg.asr && typeof cfg.asr.idle_unload_sec === "number") ? cfg.asr.idle_unload_sec : 600;
   el("httpBaseUrl").value = (cfg.asr && cfg.asr.http_base_url) || "http://127.0.0.1:8178";
   el("httpProtocol").value = (cfg.asr && cfg.asr.http_protocol) || "auto";
+  el("httpModel").value = (cfg.asr && cfg.asr.http_model) || "";
+  el("httpApiKey").value = (cfg.asr && cfg.asr.http_api_key) || "";
   el("hotwordsText").value = cfg.hotwords_text || "";
   el("stripTrailingPeriod").checked = !!(cfg.polish && cfg.polish.strip_trailing_period);
 

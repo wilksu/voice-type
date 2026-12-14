@@ -243,6 +243,12 @@ if [[ $SKIP_MODEL -eq 0 ]]; then
 	fi
 fi
 
+CONFIG_FILE="$HOME/.config/voice-type/config.json"
+if [[ ! -f "$CONFIG_FILE" ]]; then
+	"$OPT_DIR/voice-type" init-config -engine "$ENGINE" >/dev/null
+	echo "==> Initialized default config ($CONFIG_FILE) for engine: $ENGINE"
+fi
+
 if [[ $NO_SERVICE -eq 0 ]]; then
 	if ! command -v systemctl >/dev/null 2>&1; then
 		echo "[WARN] systemctl not found; skipping systemd user service setup."

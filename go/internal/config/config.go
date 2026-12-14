@@ -392,13 +392,30 @@ func Save(path string, cfg AppConfig) error {
 }
 
 func SaveDefault(path string, overwrite bool) (string, error) {
+	return SaveDefaultForEngine(path, "", overwrite)
+}
+
+// SaveDefaultForEngine writes a default config file initialized for engine
+// (or the default engine when empty). If overwrite is false and path already
+// exists, the existing file is left untouched.
+func SaveDefaultForEngine(path, engine string, overwrite bool) (string, error) {
 	target := ResolveConfigPath(path)
 	if !overwrite {
 		if _, err := os.Stat(target); err == nil {
 			return target, nil
 		}
 	}
-	if err := Save(target, DefaultConfig()); err != nil {
+	cfg := DefaultConfig()
+	if strings.TrimSpace(engine) != "" {
+		spec := LookupEngine(engine)
+		cfg.Asr.Engine = spec.ID
+		if spec.DefaultDirRel != "" {
+			cfg.Asr.ModelDir = "~/" + spec.DefaultDirRel
+		} else if spec.IsRemote {
+			cfg.Asr.ModelDir = ""
+		}
+	}
+	if err := Save(target, cfg); err != nil {
 		return "", err
 	}
 	return target, nil

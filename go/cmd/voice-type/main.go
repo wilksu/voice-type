@@ -46,7 +46,7 @@ func main() {
 	case "doctor":
 		os.Exit(cmdDoctor(*cfgPath))
 	case "init-config":
-		os.Exit(cmdInitConfig(*cfgPath, len(args) > 1 && args[1] == "--force"))
+		os.Exit(cmdInitConfig(*cfgPath, args[1:]))
 	case "download-model":
 		os.Exit(cmdDownloadModel(args[1:]))
 	case "service":
@@ -75,7 +75,7 @@ func printUsage() {
 	fmt.Println("  run              Start voice-type daemon + tray + HUD")
 	fmt.Println("  settings         Open on-demand settings page in browser")
 	fmt.Println("  doctor           Check dependencies, devices, models, and LLM")
-	fmt.Println("  init-config      Write default config JSON")
+	fmt.Println("  init-config      Write default config JSON (-engine sensevoice|qwen3-asr|http-asr, -force)")
 	fmt.Println("  download-model   Download ASR model (-engine sensevoice|qwen3-asr)")
 	fmt.Println("  service <action> Manage systemd user service (install|uninstall|start|stop|restart|status|logs)")
 	fmt.Println("  asr-server <act> Manage optional GPU GGUF llama-server container (check|start|stop|restart|status|logs|install|uninstall)")
@@ -161,7 +161,7 @@ func cmdService(args []string) int {
 }
 
 func cmdASRServer(cfgPath string, args []string) int {
-	usage := "Usage: voice-type asr-server <check|start|stop|restart|status|logs|install|uninstall> [-runtime podman|docker] [-image IMG] [-model-dir DIR] [-model-file FILE] [-mmproj-file FILE] [-port PORT]"
+	usage := "Usage: voice-type asr-server <check|start|stop|restart|status|logs|install|uninstall> [-activate] [-runtime podman|docker] [-image IMG] [-model-dir DIR] [-model-file FILE] [-mmproj-file FILE] [-port PORT]"
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, usage)
 		return 1
@@ -187,6 +187,7 @@ func cmdASRServer(cfgPath string, args []string) int {
 	modelFileFlag := fs.String("model-file", opts.ModelFile, "GGUF main model filename")
 	mmprojFileFlag := fs.String("mmproj-file", opts.MMProjFile, "GGUF mmproj filename")
 	portFlag := fs.Int("port", opts.Port, "Loopback HTTP port")
+	activateFlag := fs.Bool("activate", false, "With install: switch config.json to http-asr and reload/restart voice-type.service")
 	_ = fs.Parse(flagArgs)
 
 	if action == "" {
@@ -219,6 +220,27 @@ func cmdASRServer(cfgPath string, args []string) int {
 		err = asrserver.Logs(opts)
 	case "install":
 		err = asrserver.Install(opts)
+		if err == nil {
+			if *activateFlag {
+				cfg.Asr.Engine = "http-asr"
+				cfg.Asr.HTTPBaseURL = fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
+				cfg.Asr.HTTPProtocol = "auto"
+				if saveErr := config.Save(cfgPath, cfg); saveErr != nil {
+					log.Printf("Failed to save config %s: %v", cfgPath, saveErr)
+					return 1
+				}
+				fmt.Printf("Activated http-asr (%s) in %s\n", cfg.Asr.HTTPBaseURL, config.ResolveConfigPath(cfgPath))
+				if exec.Command("systemctl", "--user", "is-active", "--quiet", service.ServiceName).Run() == nil {
+					if relErr := exec.Command("systemctl", "--user", "reload-or-restart", service.ServiceName).Run(); relErr != nil {
+						log.Printf("Warning: failed to reload %s: %v", service.ServiceName, relErr)
+					} else {
+						fmt.Printf("Reloaded %s\n", service.ServiceName)
+					}
+				}
+			} else if !strings.EqualFold(strings.TrimSpace(cfg.Asr.Engine), "http-asr") {
+				fmt.Println("Next: run 'voice-type asr-server install -activate' or switch engine to http-asr in 'voice-type settings'.")
+			}
+		}
 	case "uninstall":
 		err = asrserver.Uninstall(opts)
 	default:
@@ -316,8 +338,13 @@ func cmdDoctor(cfgPath string) int {
 	return 1
 }
 
-func cmdInitConfig(cfgPath string, force bool) int {
-	p, err := config.SaveDefault(cfgPath, force)
+func cmdInitConfig(cfgPath string, args []string) int {
+	fs := flag.NewFlagSet("init-config", flag.ExitOnError)
+	engine := fs.String("engine", "", "Initial ASR engine (sensevoice|qwen3-asr|http-asr)")
+	force := fs.Bool("force", false, "Overwrite existing config file")
+	_ = fs.Parse(args)
+
+	p, err := config.SaveDefaultForEngine(cfgPath, *engine, *force)
 	if err != nil {
 		log.Printf("Failed: %v", err)
 		return 1

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"voice-type/internal/asr"
 	"voice-type/internal/config"
 	"voice-type/internal/hotwords"
 	"voice-type/internal/polish"
@@ -43,6 +44,8 @@ type savePayload struct {
 	IdleUnloadSec       int     `json:"idle_unload_sec"`
 	HTTPBaseURL         string  `json:"http_base_url,omitempty"`
 	HTTPProtocol        string  `json:"http_protocol,omitempty"`
+	HTTPModel           *string `json:"http_model,omitempty"`
+	HTTPAPIKey          *string `json:"http_api_key,omitempty"`
 	HotwordsText        *string `json:"hotwords_text,omitempty"`
 	StripTrailingPeriod bool    `json:"strip_trailing_period"`
 	PolishEnabled       bool    `json:"polish_enabled"`
@@ -228,6 +231,38 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 		_ = json.NewEncoder(w).Encode(map[string]any{"models": models})
 	})
 
+	mux.HandleFunc("/api/check-http-asr", func(w http.ResponseWriter, r *http.Request) {
+		inst.touch()
+		if !inst.authorized(w, r) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeJSONErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var reqBody struct {
+			HTTPBaseURL  string `json:"http_base_url"`
+			HTTPProtocol string `json:"http_protocol"`
+			HTTPAPIKey   string `json:"http_api_key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			writeJSONErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		h := asr.NewHTTPASR(config.AsrConfig{
+			Engine:       "http-asr",
+			HTTPBaseURL:  strings.TrimSpace(reqBody.HTTPBaseURL),
+			HTTPProtocol: config.NormalizeHTTPProtocol(reqBody.HTTPProtocol),
+			HTTPAPIKey:   strings.TrimSpace(reqBody.HTTPAPIKey),
+		})
+		if err := h.HealthCheck(); err != nil {
+			writeJSONErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": "HTTP ASR 服务连接正常"})
+	})
+
 	mux.HandleFunc("/api/save", func(w http.ResponseWriter, r *http.Request) {
 		inst.touch()
 		if !inst.authorized(w, r) {
@@ -266,6 +301,18 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 		}
 		if p.HTTPProtocol != "" {
 			cfg.Asr.HTTPProtocol = config.NormalizeHTTPProtocol(p.HTTPProtocol)
+		}
+		if p.HTTPModel != nil {
+			cfg.Asr.HTTPModel = strings.TrimSpace(*p.HTTPModel)
+		}
+		if p.HTTPAPIKey != nil {
+			cfg.Asr.HTTPAPIKey = strings.TrimSpace(*p.HTTPAPIKey)
+		}
+		if !config.LookupEngine(cfg.Asr.Engine).IsRemote {
+			if err := config.ValidateModelDir(cfg.Asr.Engine, cfg.Asr.ResolvedModelDir()); err != nil {
+				writeJSONErr(w, http.StatusBadRequest, fmt.Sprintf("所选引擎 %s 尚未安装模型，请先运行: voice-type download-model -engine %s", cfg.Asr.Engine, cfg.Asr.Engine))
+				return
+			}
 		}
 		if p.PasteShortcut != "" {
 			cfg.Injector.PasteShortcut = p.PasteShortcut

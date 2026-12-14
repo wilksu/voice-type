@@ -136,3 +136,39 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 		}
 	})
 }
+
+func TestSaveDefaultForEngine(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	written, err := SaveDefaultForEngine(cfgPath, "qwen3-asr", false)
+	if err != nil {
+		t.Fatalf("SaveDefaultForEngine failed: %v", err)
+	}
+	if written != cfgPath {
+		t.Fatalf("unexpected written path: %s", written)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Asr.Engine != "qwen3-asr" {
+		t.Fatalf("Asr.Engine = %q, want qwen3-asr", cfg.Asr.Engine)
+	}
+	if cfg.Asr.ModelDir != "~/"+DefaultQwen3ASRModelRel {
+		t.Fatalf("Asr.ModelDir = %q, want %q", cfg.Asr.ModelDir, "~/"+DefaultQwen3ASRModelRel)
+	}
+
+	// Ensure overwrite=false preserves existing config.
+	if _, err := SaveDefaultForEngine(cfgPath, "sensevoice", false); err != nil {
+		t.Fatalf("SaveDefaultForEngine preserve failed: %v", err)
+	}
+	cfgAfter, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after preserve failed: %v", err)
+	}
+	if cfgAfter.Asr.Engine != "qwen3-asr" {
+		t.Fatalf("expected existing config to be preserved, got %q", cfgAfter.Asr.Engine)
+	}
+}
