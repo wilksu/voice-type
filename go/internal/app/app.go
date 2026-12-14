@@ -2,7 +2,7 @@ package app
 
 import (
 	"fmt"
-	"log"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +12,7 @@ import (
 	"voice-type/internal/audio"
 	"voice-type/internal/config"
 	"voice-type/internal/hotkey"
+	"voice-type/internal/hotwords"
 	"voice-type/internal/injector"
 	"voice-type/internal/logger"
 	"voice-type/internal/notify"
@@ -29,172 +30,507 @@ func FormatPreviewText(text string, maxRunes int) string {
 	return "…" + string(runes[len(runes)-(maxRunes-1):])
 }
 
+func ComputeRMS(samples []float32) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, s := range samples {
+		v := float64(s)
+		sum += v * v
+	}
+	return math.Sqrt(sum / float64(len(samples)))
+}
+
+// NormalizeMeterLevel maps raw PCM RMS [0.0, 1.0] into a perceptually calibrated
+// dB meter level [0.0, 1.0] across [-44 dB, -20 dB] with a noise gate <= 0.006.
+func NormalizeMeterLevel(rms float32) float64 {
+	if rms <= 0.006 {
+		return 0
+	}
+	db := 20.0 * math.Log10(float64(rms))
+	norm := (db + 44.0) / 24.0
+	if norm < 0 {
+		return 0
+	}
+	if norm > 1 {
+		return 1
+	}
+	return norm
+}
+
+// NormalizePeak applies linear gain (capped at 6.0x) when peak speech amplitude
+// falls in the quiet range [0.02, 0.55), targeting 0.75 without amplifying silence.
+func NormalizePeak(samples []float32) []float32 {
+	if len(samples) == 0 {
+		return samples
+	}
+	var peak float64
+	for _, s := range samples {
+		a := math.Abs(float64(s))
+		if a > peak {
+			peak = a
+		}
+	}
+	if peak < 0.02 || peak >= 0.55 {
+		return samples
+	}
+	gain := 0.75 / peak
+	if gain > 6.0 {
+		gain = 6.0
+	}
+	out := make([]float32, len(samples))
+	for i, s := range samples {
+		v := float64(s) * gain
+		if v > 1.0 {
+			v = 1.0
+		} else if v < -1.0 {
+			v = -1.0
+		}
+		out[i] = float32(v)
+	}
+	return out
+}
+
+type SpeechStats struct {
+	TotalRMS     float64
+	PeakFrameRMS float64
+	ActiveFrames int
+}
+
+// AnalyzeSpeech checks whether samples contain active speech frames above typical
+// background fan/mic hum while allowing brief quiet utterances inside longer holds.
+func AnalyzeSpeech(samples []float32, sampleRate int) (bool, SpeechStats) {
+	totalRMS := ComputeRMS(samples)
+	stats := SpeechStats{TotalRMS: totalRMS}
+	if len(samples) == 0 || totalRMS < 0.002 {
+		return false, stats
+	}
+
+	frameSize := sampleRate / 20 // 50ms
+	if frameSize <= 0 || len(samples) < frameSize {
+		stats.PeakFrameRMS = totalRMS
+		if totalRMS >= 0.009 {
+			stats.ActiveFrames = 1
+			return true, stats
+		}
+		return false, stats
+	}
+
+	for i := 0; i+frameSize <= len(samples); i += frameSize {
+		frameRMS := ComputeRMS(samples[i : i+frameSize])
+		if frameRMS > stats.PeakFrameRMS {
+			stats.PeakFrameRMS = frameRMS
+		}
+		if frameRMS >= 0.009 {
+			stats.ActiveFrames++
+		}
+	}
+	return stats.ActiveFrames >= 2, stats
+}
+
+// HasSpeech returns true only when audio has enough active speech frames above
+// typical mic noise/fan hum, preventing hallucinations on silence.
+func HasSpeech(samples []float32, sampleRate int) bool {
+	ok, _ := AnalyzeSpeech(samples, sampleRate)
+	return ok
+}
+
 type VoiceTypeApp struct {
 	cfgPath  string
 	cfg      config.AppConfig
 	recorder *audio.PipeWireRecorder
-	asr      *asr.SenseVoiceASR
+	asr      asr.Recognizer
+	hotwords *hotwords.Store
 	polisher *polish.DoubaoPolisher
 	injector *injector.WaylandTextInjector
 	notifier *notify.StatusNotifier
 
 	mu            sync.Mutex
+	processMu     sync.Mutex
 	listener      *hotkey.EvdevListener
 	tray          *tray.Tray
 	enabled       atomic.Bool
 	polishEnabled atomic.Bool
 	quitting      atomic.Bool
+	recording     bool
 	reloadCh      chan struct{}
 	sessionID     atomic.Int64
-	previewStop   chan struct{}
+	maxDurTimer   *time.Timer
+	idleTimer     *time.Timer
+	meterStop     chan struct{}
 }
 
 func New(cfgPath string, cfg config.AppConfig) *VoiceTypeApp {
 	logger.SetLevel(cfg.Logging.Level)
+	rec := audio.NewPipeWireRecorder(audio.SampleRate)
+	rec.SetPreRollMs(cfg.Hotkey.PreRollMs)
+
+	hwStore := hotwords.NewStore(cfg.Asr.ResolvedHotwordsFile())
+	asrRec := asr.NewRecognizer(cfg.Asr)
+	polisher := polish.NewDoubaoPolisher(cfg.Polish)
+
 	app := &VoiceTypeApp{
 		cfgPath:  cfgPath,
 		cfg:      cfg,
-		recorder: audio.NewPipeWireRecorder(audio.SampleRate),
-		asr:      asr.NewSenseVoiceASR(cfg.Asr),
-		polisher: polish.NewDoubaoPolisher(cfg.Polish),
+		recorder: rec,
+		asr:      asrRec,
+		hotwords: hwStore,
+		polisher: polisher,
 		injector: injector.NewWaylandTextInjector(cfg.Injector),
 		notifier: notify.NewStatusNotifier(cfg.Notify),
 		reloadCh: make(chan struct{}, 1),
 	}
+	app.wireASRHotwords(asrRec)
+	app.wirePolisherHotwords(polisher)
 	app.enabled.Store(true)
 	app.polishEnabled.Store(cfg.Polish.Enabled)
 	return app
 }
 
-func (a *VoiceTypeApp) onStart() {
-	a.mu.Lock()
-	sid := a.sessionID.Add(1)
-	stopCh := make(chan struct{})
-	a.previewStop = stopCh
-	notifier := a.notifier
-	err := a.recorder.Start()
-	a.mu.Unlock()
-
-	if err != nil {
-		log.Printf("Failed to start recording: %v", err)
-		notifier.OnError("录音失败", err.Error())
+func (a *VoiceTypeApp) wireASRHotwords(rec asr.Recognizer) {
+	if rec == nil {
 		return
 	}
-	notifier.OnListeningStart()
-	go a.previewLoop(sid, stopCh)
+	rec.SetHotwordsProvider(func() string {
+		a.mu.Lock()
+		store := a.hotwords
+		a.mu.Unlock()
+		if store == nil {
+			return ""
+		}
+		return store.CSV(hotwords.DefaultMaxHotwords)
+	})
 }
 
-func (a *VoiceTypeApp) previewLoop(sid int64, stopCh <-chan struct{}) {
-	lastShown := ""
-	select {
-	case <-stopCh:
+func (a *VoiceTypeApp) wirePolisherHotwords(pol *polish.DoubaoPolisher) {
+	if pol == nil {
 		return
-	case <-time.After(450 * time.Millisecond):
+	}
+	pol.SetHotwordsProvider(func() []string {
+		a.mu.Lock()
+		store := a.hotwords
+		a.mu.Unlock()
+		if store == nil {
+			return nil
+		}
+		return store.Words(hotwords.DefaultMaxHotwords)
+	})
+}
+
+func (a *VoiceTypeApp) cancelIdleUnload() {
+	a.mu.Lock()
+	if a.idleTimer != nil {
+		a.idleTimer.Stop()
+		a.idleTimer = nil
+	}
+	a.mu.Unlock()
+}
+
+func (a *VoiceTypeApp) scheduleIdleUnload() {
+	a.mu.Lock()
+	if a.idleTimer != nil {
+		a.idleTimer.Stop()
+		a.idleTimer = nil
+	}
+	idleSec := a.cfg.Asr.IdleUnloadSec
+	if idleSec <= 0 || a.recording || a.quitting.Load() {
+		a.mu.Unlock()
+		return
+	}
+	a.idleTimer = time.AfterFunc(time.Duration(idleSec)*time.Second, func() {
+		a.unloadIdleASR()
+	})
+	a.mu.Unlock()
+}
+
+func (a *VoiceTypeApp) unloadIdleASR() {
+	if !a.processMu.TryLock() {
+		return
+	}
+	defer a.processMu.Unlock()
+
+	a.mu.Lock()
+	if a.recording || a.quitting.Load() || a.asr == nil {
+		a.mu.Unlock()
+		return
+	}
+	rec := a.asr
+	idleSec := a.cfg.Asr.IdleUnloadSec
+	a.mu.Unlock()
+
+	if idleSec <= 0 {
+		return
+	}
+	if rec.Unload() {
+		logger.Infof("Unloaded idle ASR recognizer after %ds inactivity", idleSec)
+	}
+}
+
+func (a *VoiceTypeApp) onStart() bool {
+	if !a.enabled.Load() {
+		return false
+	}
+	a.cancelIdleUnload()
+
+	a.mu.Lock()
+	sid := a.sessionID.Add(1)
+	hk := a.cfg.Hotkey
+	restoreClip := a.cfg.Injector.RestoreClipboard
+	notifier := a.notifier
+	a.mu.Unlock()
+
+	if restoreClip {
+		a.injector.BeginBackup()
 	}
 
-	ticker := time.NewTicker(450 * time.Millisecond)
+	if err := a.recorder.Start(); err != nil {
+		a.injector.CancelBackup()
+		logger.Errorf("[sid=%d] Failed to start recording: %v", sid, err)
+		notifier.OnError("录音失败", err.Error())
+		a.scheduleIdleUnload()
+		return false
+	}
+
+	a.mu.Lock()
+	a.recording = true
+	a.stopMeterLocked()
+	meterStop := make(chan struct{})
+	a.meterStop = meterStop
+	if a.maxDurTimer != nil {
+		a.maxDurTimer.Stop()
+		a.maxDurTimer = nil
+	}
+	if hk.MaxDurationSec > 0 {
+		maxDur := time.Duration(hk.MaxDurationSec * float64(time.Second))
+		a.maxDurTimer = time.AfterFunc(maxDur, func() {
+			a.onMaxDuration(sid)
+		})
+	}
+	a.mu.Unlock()
+
+	notifier.OnListeningStart()
+	go a.meterLoop(sid, meterStop, notifier)
+	logger.Infof("[sid=%d] Recording started (hotkey=%s mode=%s pre_roll=%dms)", sid, hk.Key, hk.Mode, hk.PreRollMs)
+	return true
+}
+
+func (a *VoiceTypeApp) stopMeterLocked() {
+	if a.meterStop != nil {
+		close(a.meterStop)
+		a.meterStop = nil
+	}
+}
+
+func (a *VoiceTypeApp) meterLoop(sid int64, stopCh <-chan struct{}, notifier *notify.StatusNotifier) {
+	started := time.Now()
+	heardSpeech := false
+	ticker := time.NewTicker(45 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
-		if sid != a.sessionID.Load() {
-			return
-		}
-		snap := a.recorder.Snapshot()
-		if snap != nil && snap.DurationSec >= 0.35 {
-			text, err := a.asr.Transcribe(snap.Samples, snap.SampleRate)
-			if err == nil && text != "" && sid == a.sessionID.Load() {
-				select {
-				case <-stopCh:
-					return
-				default:
-				}
-				formatted := FormatPreviewText(text, 24)
-				if formatted != lastShown {
-					lastShown = formatted
-					a.mu.Lock()
-					notifier := a.notifier
-					a.mu.Unlock()
-					notifier.OnListeningPreview(formatted)
-				}
-			}
-		}
 		select {
 		case <-stopCh:
 			return
 		case <-ticker.C:
 		}
+		if sid != a.sessionID.Load() || a.quitting.Load() {
+			return
+		}
+		rms, hasSamples := a.recorder.CurrentLevel()
+		if rms >= 0.009 {
+			heardSpeech = true
+		}
+		elapsed := time.Since(started)
+		silentWarn := (!hasSamples && elapsed >= 1000*time.Millisecond) ||
+			(!heardSpeech && elapsed >= 1500*time.Millisecond)
+		notifier.OnListeningLevel(NormalizeMeterLevel(rms), silentWarn)
 	}
+}
+
+func (a *VoiceTypeApp) onMaxDuration(sid int64) {
+	a.mu.Lock()
+	if !a.recording || a.sessionID.Load() != sid {
+		a.mu.Unlock()
+		return
+	}
+	listener := a.listener
+	maxSec := a.cfg.Hotkey.MaxDurationSec
+	a.mu.Unlock()
+
+	logger.Warnf("[sid=%d] Max recording duration (%.0fs) reached; stopping", sid, maxSec)
+	if listener != nil {
+		listener.ResetActive()
+	}
+	a.onStop()
 }
 
 func (a *VoiceTypeApp) onStop() {
 	a.mu.Lock()
-	if a.previewStop != nil {
-		close(a.previewStop)
-		a.previewStop = nil
+	sid := a.sessionID.Load()
+	wasRecording := a.recording
+	a.recording = false
+	a.stopMeterLocked()
+	if a.maxDurTimer != nil {
+		a.maxDurTimer.Stop()
+		a.maxDurTimer = nil
 	}
-	rec := a.recorder.Stop()
 	minDur := a.cfg.Hotkey.MinDurationSec
 	notifier := a.notifier
 	a.mu.Unlock()
 
-	if rec == nil || rec.DurationSec < minDur {
+	if !wasRecording {
+		return
+	}
+
+	rec := a.recorder.Stop()
+	if rec == nil {
+		a.injector.CancelBackup()
+		logger.Infof("[sid=%d] Dropped: no audio recorded (min=%.2fs)", sid, minDur)
+		notifier.OnDone("")
+		a.scheduleIdleUnload()
+		return
+	}
+	logger.Infof("[sid=%d] Recording stopped (audio=%.2fs wall=%.2fs samples=%d)", sid, rec.DurationSec, rec.ElapsedSec, len(rec.Samples))
+	if rec.DurationSec < minDur {
+		a.injector.CancelBackup()
+		logger.Infof("[sid=%d] Dropped: recording too short (audio=%.2fs < min=%.2fs wall=%.2fs)", sid, rec.DurationSec, minDur, rec.ElapsedSec)
+		notifier.OnDone("")
+		a.scheduleIdleUnload()
+		return
+	}
+
+	go a.processAudio(sid, rec.Samples, rec.SampleRate, rec.DurationSec)
+}
+
+func (a *VoiceTypeApp) processAudio(sid int64, samples []float32, sampleRate int, durationSec float64) {
+	t0 := time.Now()
+	a.processMu.Lock()
+	defer a.processMu.Unlock()
+	defer a.scheduleIdleUnload()
+
+	queueWaitMs := time.Since(t0).Milliseconds()
+	if queueWaitMs > 5 {
+		logger.Infof("[sid=%d] Waited %dms for previous pipeline job", sid, queueWaitMs)
+	}
+
+	a.mu.Lock()
+	notifier := a.notifier
+	asrRec := a.asr
+	polisher := a.polisher
+	inj := a.injector
+	listener := a.listener
+	engineName := a.cfg.Asr.Engine
+	logTranscript := a.cfg.Logging.LogTranscript
+	stripPeriod := a.cfg.Polish.StripTrailingPeriod
+	a.mu.Unlock()
+
+	ok, speechStats := AnalyzeSpeech(samples, sampleRate)
+	if !ok {
+		inj.CancelBackup()
+		logger.Infof("[sid=%d] Dropped: no active speech (audio=%.2fs rms=%.4f peak_frame=%.4f active_frames=%d)",
+			sid, durationSec, speechStats.TotalRMS, speechStats.PeakFrameRMS, speechStats.ActiveFrames)
 		notifier.OnDone("")
 		return
 	}
 
-	go a.processAudio(rec.Samples, rec.SampleRate, rec.DurationSec)
-}
-
-func (a *VoiceTypeApp) processAudio(samples []float32, sampleRate int, durationSec float64) {
-	t0 := time.Now()
-	a.mu.Lock()
-	notifier := a.notifier
-	polisher := a.polisher
-	inj := a.injector
-	a.mu.Unlock()
-
+	samples = NormalizePeak(samples)
 	notifier.OnProcessing()
 
 	tAsr := time.Now()
-	rawText, err := a.asr.Transcribe(samples, sampleRate)
+	rawText, err := asrRec.Transcribe(samples, sampleRate)
 	asrMs := time.Since(tAsr).Milliseconds()
 	if err != nil {
-		log.Printf("ASR failed: %v", err)
+		inj.CancelBackup()
+		logger.Errorf("[sid=%d] ASR failed (%dms, engine=%s): %v", sid, asrMs, engineName, err)
 		notifier.OnError("识别失败", err.Error())
 		return
 	}
+	rawText = strings.TrimSpace(rawText)
+
 	if rawText == "" {
+		inj.CancelBackup()
+		logger.Infof("[sid=%d] Dropped: ASR returned empty text (audio=%.2fs asr=%dms engine=%s)", sid, durationSec, asrMs, engineName)
 		notifier.OnDone("")
 		return
 	}
 
 	finalText := rawText
 	var polishMs int64
+	polishStatus := "disabled"
 	if a.polishEnabled.Load() {
 		tPolish := time.Now()
-		finalText = polisher.Polish(rawText)
+		finalText, polishStatus = polisher.PolishDetailed(rawText)
 		polishMs = time.Since(tPolish).Milliseconds()
+		if strings.TrimSpace(finalText) == "" {
+			finalText = rawText
+			polishStatus = "empty_fallback"
+		}
+	} else if stripPeriod {
+		if stripped := polish.StripTrailingPeriod(rawText); stripped != "" {
+			finalText = stripped
+		}
 	}
 
-	if err := inj.Inject(finalText); err != nil {
-		log.Printf("Inject failed: %v", err)
+	notifier.OnInjecting()
+
+	var modWaitMs int64
+	if listener != nil {
+		tMod := time.Now()
+		rem, released := listener.WaitModifiersReleased(400 * time.Millisecond)
+		modWaitMs = time.Since(tMod).Milliseconds()
+		if !released {
+			logger.Warnf("[sid=%d] Modifiers still held before paste after %dms: %v", sid, modWaitMs, rem)
+		} else if modWaitMs > 0 {
+			logger.Infof("[sid=%d] Waited %dms for modifier release before paste", sid, modWaitMs)
+		}
+	}
+
+	injStats, err := inj.InjectWithStats(finalText)
+	if err != nil {
+		logger.Errorf("[sid=%d] Inject failed (asr=%dms polish=%dms[%s]): %v",
+			sid, asrMs, polishMs, polishStatus, err)
 		notifier.OnError("上屏失败", err.Error())
 		return
 	}
 
 	totalMs := time.Since(t0).Milliseconds()
-	a.mu.Lock()
-	logTranscript := a.cfg.Logging.LogTranscript
-	a.mu.Unlock()
 	if logTranscript {
-		logger.Debugf("[%dms = ASR %dms + Polish %dms] %q -> %q", totalMs, asrMs, polishMs, rawText, finalText)
+		logger.Debugf("[sid=%d] Done total=%dms (asr=%dms polish=%dms[%s] mod_wait=%dms inject=%dms[backup=%dms(%s) wl_copy=%dms paste_delay=%dms ydotool=%dms restore_delay=%dms]) %q -> %q",
+			sid, totalMs, asrMs, polishMs, polishStatus, modWaitMs,
+			injStats.TotalMs, injStats.ReadClipMs, injStats.BackupStatus, injStats.WriteClipMs,
+			injStats.PasteDelayMs, injStats.YdotoolMs, injStats.RestoreDelayMs, rawText, finalText)
 	} else {
-		logger.Infof("[%dms = ASR %dms + Polish %dms] len=%d->%d", totalMs, asrMs, polishMs, len([]rune(rawText)), len([]rune(finalText)))
+		logger.Infof("[sid=%d] Done total=%dms (asr=%dms polish=%dms[%s] mod_wait=%dms inject=%dms[backup=%dms(%s) wl_copy=%dms paste_delay=%dms ydotool=%dms restore_delay=%dms]) len=%d->%d",
+			sid, totalMs, asrMs, polishMs, polishStatus, modWaitMs,
+			injStats.TotalMs, injStats.ReadClipMs, injStats.BackupStatus, injStats.WriteClipMs,
+			injStats.PasteDelayMs, injStats.YdotoolMs, injStats.RestoreDelayMs,
+			len([]rune(rawText)), len([]rune(finalText)))
 	}
 	notifier.OnDone(FormatPreviewText(finalText, 36))
 }
 
+func (a *VoiceTypeApp) closeRecognizers() {
+	a.mu.Lock()
+	mainRec := a.asr
+	a.asr = nil
+	a.mu.Unlock()
+	if mainRec != nil {
+		mainRec.Close()
+	}
+}
+
 func (a *VoiceTypeApp) Run() error {
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	logger.Infof("Starting voice-type (engine=%s threads=%d http_url=%s proto=%s hotkey=%s/%s pre_roll=%dms min_dur=%.2fs max_dur=%.0fs paste=%s paste_delay=%dms restore=%t restore_delay=%dms notify=%s polish=%t strip_period=%t idle_unload=%ds log_level=%s log_transcript=%t)",
+		cfg.Asr.Engine, cfg.Asr.EffectiveNumThreads(), cfg.Asr.HTTPBaseURL, cfg.Asr.HTTPProtocol,
+		cfg.Hotkey.Key, cfg.Hotkey.Mode, cfg.Hotkey.PreRollMs, cfg.Hotkey.MinDurationSec, cfg.Hotkey.MaxDurationSec,
+		cfg.Injector.PasteShortcut, cfg.Injector.PasteDelayMs, cfg.Injector.RestoreClipboard, cfg.Injector.RestoreDelayMs,
+		cfg.Notify.Mode, cfg.Polish.Enabled, cfg.Polish.StripTrailingPeriod,
+		cfg.Asr.IdleUnloadSec, cfg.Logging.Level, cfg.Logging.LogTranscript)
+
 	if missing := a.injector.CheckDependencies(); len(missing) > 0 {
 		return fmt.Errorf("missing system tools: %s", strings.Join(missing, ", "))
 	}
@@ -203,29 +539,44 @@ func (a *VoiceTypeApp) Run() error {
 	}
 	defer a.injector.Cleanup()
 
+	a.recorder.SetEnabled(true)
+	a.recorder.EnsureBackground()
+	defer a.recorder.Close()
+
 	if err := a.asr.Load(); err != nil {
 		return err
 	}
-	defer a.asr.Close()
+	defer a.closeRecognizers()
 
 	if a.polishEnabled.Load() {
-		a.polisher.ResolveModel()
+		go a.polisher.ResolveModel()
 	}
 
 	tr, err := tray.Start(true, a.polishEnabled.Load(), a.cfg.Hotkey.Key, tray.Callbacks{
 		OnToggleEnabled: func(enabled bool) {
 			a.enabled.Store(enabled)
+			a.recorder.SetEnabled(enabled)
 			a.mu.Lock()
 			l := a.listener
 			a.mu.Unlock()
 			if l != nil {
 				l.SetEnabled(enabled)
 			}
-			log.Printf("Voice input enabled=%v", enabled)
+			logger.Infof("Voice input enabled=%v", enabled)
 		},
 		OnTogglePolish: func(enabled bool) {
 			a.polishEnabled.Store(enabled)
-			log.Printf("AI polish enabled=%v", enabled)
+			a.mu.Lock()
+			a.cfg.Polish.Enabled = enabled
+			cfgCopy := a.cfg
+			pol := polish.NewDoubaoPolisher(a.cfg.Polish)
+			a.wirePolisherHotwords(pol)
+			a.polisher = pol
+			a.mu.Unlock()
+			if err := config.Save(a.cfgPath, cfgCopy); err != nil {
+				logger.Warnf("Failed to persist polish toggle to config: %v", err)
+			}
+			logger.Infof("AI polish enabled=%v", enabled)
 		},
 		OnOpenSettings: func() {
 			settingsweb.Open(a.cfgPath, a.Reload)
@@ -235,7 +586,7 @@ func (a *VoiceTypeApp) Run() error {
 		},
 	})
 	if err != nil {
-		log.Printf("System tray disabled: %v", err)
+		logger.Warnf("System tray disabled: %v", err)
 	} else {
 		a.tray = tr
 		defer tr.Close()
@@ -243,6 +594,7 @@ func (a *VoiceTypeApp) Run() error {
 
 	defer a.notifier.Close()
 	a.notifier.OnReady(a.cfg.Hotkey.Key)
+	a.scheduleIdleUnload()
 
 	for {
 		a.mu.Lock()
@@ -278,16 +630,42 @@ func (a *VoiceTypeApp) Run() error {
 func (a *VoiceTypeApp) Reload() {
 	cfg, err := config.Load(a.cfgPath)
 	if err != nil {
-		log.Printf("Reload config failed: %v", err)
+		logger.Errorf("Reload config failed: %v", err)
 		return
 	}
+
+	a.cancelIdleUnload()
+
 	a.mu.Lock()
 	oldKey := a.cfg.Hotkey.Key
+	oldAsrCfg := a.cfg.Asr
 	a.cfg = cfg
 	oldNotifier := a.notifier
 	a.notifier = notify.NewStatusNotifier(cfg.Notify)
 	a.polisher = polish.NewDoubaoPolisher(cfg.Polish)
+	a.wirePolisherHotwords(a.polisher)
 	a.injector.UpdateConfig(cfg.Injector)
+	if a.hotwords != nil {
+		a.hotwords.UpdatePath(cfg.Asr.ResolvedHotwordsFile())
+	}
+
+	var oldAsr asr.Recognizer
+	if cfg.Asr.Engine != oldAsrCfg.Engine ||
+		cfg.Asr.ModelDir != oldAsrCfg.ModelDir ||
+		cfg.Asr.Language != oldAsrCfg.Language ||
+		cfg.Asr.UseITN != oldAsrCfg.UseITN ||
+		cfg.Asr.UseInt8 != oldAsrCfg.UseInt8 ||
+		cfg.Asr.EffectiveNumThreads() != oldAsrCfg.EffectiveNumThreads() ||
+		cfg.Asr.HTTPBaseURL != oldAsrCfg.HTTPBaseURL ||
+		cfg.Asr.HTTPProtocol != oldAsrCfg.HTTPProtocol ||
+		cfg.Asr.HTTPModel != oldAsrCfg.HTTPModel ||
+		cfg.Asr.HTTPAPIKey != oldAsrCfg.HTTPAPIKey ||
+		cfg.Asr.HTTPTimeoutSec != oldAsrCfg.HTTPTimeoutSec {
+		oldAsr = a.asr
+		a.asr = asr.NewRecognizer(cfg.Asr)
+		a.wireASRHotwords(a.asr)
+	}
+	newAsr := a.asr
 	oldListener := a.listener
 	if oldListener != nil {
 		if cfg.Hotkey.Key != oldKey {
@@ -304,7 +682,16 @@ func (a *VoiceTypeApp) Reload() {
 	pol := a.polisher
 	a.mu.Unlock()
 
+	a.recorder.SetPreRollMs(cfg.Hotkey.PreRollMs)
 	oldNotifier.Close()
+	if oldAsr != nil {
+		oldAsr.Close()
+		go func() {
+			if err := newAsr.Load(); err != nil {
+				logger.Warnf("Reload ASR load failed: %v", err)
+			}
+		}()
+	}
 	logger.SetLevel(cfg.Logging.Level)
 	a.polishEnabled.Store(cfg.Polish.Enabled)
 	if cfg.Polish.Enabled {
@@ -313,19 +700,22 @@ func (a *VoiceTypeApp) Reload() {
 	if tr != nil {
 		tr.UpdateState(a.enabled.Load(), cfg.Polish.Enabled, cfg.Hotkey.Key)
 	}
-	log.Printf("Reloaded config from %s", a.cfgPath)
+	a.scheduleIdleUnload()
+	logger.Infof("Reloaded config from %s", a.cfgPath)
 }
 
 func OpenSettingsWindow(cfgPath string) {
-	settingsweb.Open(cfgPath, nil)
+	settingsweb.OpenAndWait(cfgPath, nil)
 }
 
 func (a *VoiceTypeApp) Stop() {
 	a.quitting.Store(true)
+	a.cancelIdleUnload()
 	a.mu.Lock()
-	if a.previewStop != nil {
-		close(a.previewStop)
-		a.previewStop = nil
+	a.stopMeterLocked()
+	if a.maxDurTimer != nil {
+		a.maxDurTimer.Stop()
+		a.maxDurTimer = nil
 	}
 	if a.listener != nil {
 		a.listener.Stop()

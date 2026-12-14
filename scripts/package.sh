@@ -18,6 +18,10 @@ echo "==> Bundling sherpa-onnx & onnxruntime shared libraries..."
 SHERPA_LIB_DIR="$(go list -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux)/lib/x86_64-unknown-linux-gnu"
 cp "$SHERPA_LIB_DIR"/libsherpa-onnx-c-api.so "$DIST_DIR/lib/"
 cp "$SHERPA_LIB_DIR"/libonnxruntime.so "$DIST_DIR/lib/"
+chmod 0644 "$DIST_DIR/lib/"*.so
+
+mkdir -p "$DIST_DIR/deploy/asr-server"
+cp "$ROOT_DIR/deploy/asr-server/compose.yaml" "$DIST_DIR/deploy/asr-server/compose.yaml"
 
 echo "==> Creating release tarball..."
 cd "$ROOT_DIR/dist"

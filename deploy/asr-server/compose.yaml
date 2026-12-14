@@ -1,0 +1,63 @@
+# Optional standalone GPU ASR server for voice-type (Qwen3-ASR-1.7B GGUF via llama-server Vulkan).
+#
+# Dependencies:
+#   1. Container runtime: podman (recommended on Fedora/Bazzite) or docker
+#   2. Vulkan GPU device: /dev/dri
+#   3. Dedicated model directory: ~/.local/share/voice-type/models/qwen3-asr-1.7b-gguf/
+#      containing:
+#        - Qwen3-ASR-1.7B-Q8_0.gguf
+#        - mmproj-Qwen3-ASR-1.7B-Q8_0.gguf
+#
+# Notes:
+#   - On rootless Podman, `restart: unless-stopped` only restarts containers across reboots if
+#     `podman-restart.service` is enabled. For native systemd auto-start on login, prefer:
+#       voice-type asr-server install
+#   - Usage with Compose:
+#       podman compose -f deploy/asr-server/compose.yaml up -d
+#       docker compose -f deploy/asr-server/compose.yaml up -d
+
+services:
+  qwen3-asr-server:
+    image: ${VOICE_TYPE_ASR_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-vulkan}
+    # China mirror alternative:
+    # image: ghcr.nju.edu.cn/ggml-org/llama.cpp:server-vulkan
+    container_name: voice-type-asr-server
+    restart: unless-stopped
+    network_mode: host
+    devices:
+      - /dev/dri:/dev/dri
+    security_opt:
+      - label=disable
+    volumes:
+      - ${VOICE_TYPE_GGUF_DIR:-${HOME}/.local/share/voice-type/models/qwen3-asr-1.7b-gguf}:/models:ro
+    command:
+      - -m
+      - /models/${VOICE_TYPE_GGUF_MODEL:-Qwen3-ASR-1.7B-Q8_0.gguf}
+      - --mmproj
+      - /models/${VOICE_TYPE_GGUF_MMPROJ:-mmproj-Qwen3-ASR-1.7B-Q8_0.gguf}
+      - --host
+      - 127.0.0.1
+      - --port
+      - "${VOICE_TYPE_ASR_PORT:-8178}"
+      - -ngl
+      - "99"
+      - -c
+      - "4096"
+      - -np
+      - "1"
+      - -fa
+      - auto
+      - --no-webui
+      - -to
+      - "60"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${VOICE_TYPE_ASR_PORT:-8178}/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

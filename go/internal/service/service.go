@@ -5,8 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-
-	"voice-type/internal/kwin"
 )
 
 const ServiceName = "voice-type.service"
@@ -34,15 +32,13 @@ func Install() error {
 		return err
 	}
 
-	// Ensure KWin HUD rule is installed too (pure Go)
-	_, _ = kwin.InstallRule(12.0)
-
 	unit := fmt.Sprintf(`[Unit]
 Description=voice-type local bilingual voice input daemon
 After=graphical-session.target pipewire.service
 
 [Service]
 Type=simple
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=%s run
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
@@ -74,6 +70,7 @@ func Uninstall() error {
 		return err
 	}
 	_ = runCmd("systemctl", "--user", "daemon-reload")
+	_ = exec.Command("systemctl", "--user", "reset-failed", ServiceName).Run()
 	fmt.Printf("Removed %s\n", unitPath)
 	return nil
 }

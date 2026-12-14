@@ -8,6 +8,7 @@
   :root {
     --bg: #141418;
     --card: #1d1e24;
+    --section-bg: rgba(255,255,255,0.025);
     --border: rgba(255,255,255,0.09);
     --text: #f4f4f5;
     --muted: #a1a1aa;
@@ -18,19 +19,19 @@
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 28px 16px;
+    padding: 20px 18px 28px;
     background: var(--bg);
     color: var(--text);
     font-family: system-ui, -apple-system, "Noto Sans CJK SC", sans-serif;
     font-size: 14px;
   }
   .container {
-    max-width: 560px;
+    max-width: 700px;
     margin: 0 auto;
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: 14px;
-    padding: 22px 24px;
+    padding: 20px 24px;
   }
   h1 {
     margin: 0 0 18px;
@@ -45,12 +46,39 @@
     background: var(--accent);
     display: inline-block;
   }
+  .section {
+    background: var(--section-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px 6px;
+    margin-bottom: 14px;
+  }
+  .section-title {
+    margin: 0 0 12px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+    letter-spacing: 0.3px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .section-sub {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--muted);
+  }
   .row {
     display: grid;
-    grid-template-columns: 145px 1fr;
+    grid-template-columns: 135px 1fr;
     align-items: center;
     gap: 12px;
-    margin-bottom: 12px;
+    margin-bottom: 11px;
+  }
+  @media (max-width: 520px) {
+    body { padding: 12px 10px 24px; }
+    .container { padding: 16px; }
+    .row { grid-template-columns: 1fr; gap: 6px; }
   }
   label { color: var(--muted); font-size: 13px; }
   input[type="text"], input[type="password"], input[type="number"], select, textarea {
@@ -63,11 +91,17 @@
     font-size: 13px;
     outline: none;
   }
-  input:focus, select:focus, textarea:focus {
-    border-color: var(--accent);
-  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   .inline { display: flex; gap: 8px; align-items: center; }
   .inline > input, .inline > select { flex: 1; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .subpanel {
+    margin: 6px 0 10px;
+    padding: 10px 12px 2px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.32);
+  }
   button {
     background: #272832;
     color: var(--text);
@@ -95,12 +129,13 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin: 14px 0 6px;
+    margin: 8px 0 6px;
   }
   textarea {
     min-height: 82px;
     resize: vertical;
     line-height: 1.5;
+    margin-bottom: 10px;
   }
   .footer {
     margin-top: 16px;
@@ -110,147 +145,190 @@
     gap: 12px;
   }
   .status { font-size: 13px; color: var(--muted); }
-  .range-wrap { display: flex; align-items: center; gap: 10px; }
-  .range-wrap input[type="range"] { flex: 1; accent-color: var(--accent); }
-  .range-val { min-width: 38px; text-align: right; color: var(--text); font-size: 13px; }
-  .tags { display: flex; flex-wrap: wrap; gap: 6px; }
-  .tag-btn {
-    padding: 5px 10px;
-    font-size: 12px;
-    border-radius: 999px;
-    background: var(--input-bg);
-    color: var(--muted);
-    border: 1px solid var(--border);
-  }
-  .tag-btn.active {
-    background: rgba(52, 211, 153, 0.16);
-    color: var(--accent);
-    border-color: var(--accent);
-  }
 </style>
 </head>
 <body>
 <div class="container">
   <h1><span class="dot"></span> voice-type 设置</h1>
 
-  <div class="row">
-    <label>触发快捷键</label>
-    <div class="inline">
-      <input id="hotkeyKey" type="text" readonly />
-      <button id="recordBtn" type="button">录制快捷键</button>
+  <div class="section">
+    <div class="section-title">
+      <span>快捷键与上屏</span>
+      <span class="section-sub">基础交互</span>
+    </div>
+
+    <div class="row">
+      <label>触发快捷键</label>
+      <div class="inline">
+        <input id="hotkeyKey" type="text" readonly />
+        <select id="hotkeyPreset" style="max-width:150px;">
+          <option value="">常用预设...</option>
+          <option value="KEY_RIGHTALT">右 Alt</option>
+          <option value="KEY_RIGHTCTRL">右 Ctrl</option>
+          <option value="KEY_CAPSLOCK">CapsLock</option>
+          <option value="KEY_PAUSE">Pause</option>
+          <option value="KEY_F13">F13 (鼠标推荐)</option>
+          <option value="KEY_F14">F14</option>
+          <option value="KEY_F15">F15</option>
+          <option value="KEY_F16">F16</option>
+        </select>
+        <button id="recordBtn" type="button">录制</button>
+      </div>
+    </div>
+
+    <div class="row">
+      <label>触发模式</label>
+      <select id="hotkeyMode">
+        <option value="push_to_talk">按住说话，松开上屏</option>
+        <option value="toggle">按一下开始，再按一下上屏</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <label>粘贴方式</label>
+      <select id="pasteShortcut">
+        <option value="ctrl+v">Ctrl + V（通用应用）</option>
+        <option value="ctrl+shift+v">Ctrl + Shift + V（终端专用）</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <label>保护原剪贴板</label>
+      <div class="inline">
+        <input id="restoreClipboard" type="checkbox" style="width:auto;" />
+        <span class="hint">上屏后恢复原剪贴板（写入语音时不进 Klipper 历史）</span>
+      </div>
+    </div>
+
+    <div class="row">
+      <label>状态提示</label>
+      <select id="notifyMode">
+        <option value="hud">底部波形胶囊 + 轻提示音</option>
+        <option value="osd">KDE 原生 OSD + 轻提示音</option>
+        <option value="sound">仅轻提示音</option>
+        <option value="errors_only">仅报错弹窗</option>
+        <option value="off">全部关闭</option>
+      </select>
     </div>
   </div>
 
-  <div class="row">
-    <label>触发模式</label>
-    <select id="hotkeyMode">
-      <option value="push_to_talk">按住说话，松开上屏</option>
-      <option value="toggle">按一下开始，再按一下上屏</option>
-    </select>
+  <div class="section">
+    <div class="section-title">
+      <span>语音识别与热词</span>
+      <span class="section-sub">模型、标点与常用词表</span>
+    </div>
+
+    <div class="row">
+      <label>识别引擎</label>
+      <select id="asrEngine"></select>
+    </div>
+
+    <div id="httpAsrFields" class="subpanel" style="display:none;">
+      <div class="row">
+        <label>HTTP 服务地址</label>
+        <div class="inline">
+          <input id="httpBaseUrl" type="text" placeholder="http://127.0.0.1:8178" />
+          <button id="testHttpAsrBtn" type="button">测试</button>
+        </div>
+      </div>
+      <div class="row">
+        <label>接口协议</label>
+        <select id="httpProtocol">
+          <option value="auto">自动（llama-server 多模态）</option>
+          <option value="llama-chat">llama-server (/v1/chat/completions)</option>
+          <option value="openai">OpenAI (/v1/audio/transcriptions)</option>
+          <option value="whisper">whisper-server (/inference)</option>
+        </select>
+      </div>
+      <div id="httpAuthFields" style="display:none;">
+        <div class="row">
+          <label>模型名称</label>
+          <input id="httpModel" type="text" placeholder="例如 whisper-1 / FunAudioLLM/SenseVoiceSmall" />
+        </div>
+        <div class="row">
+          <label>API Key</label>
+          <div class="inline">
+            <input id="httpApiKey" type="password" placeholder="本地无鉴权服务可留空" />
+            <button id="toggleHttpKeyBtn" type="button">显示</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="asrLanguageRow" class="row">
+      <label>识别语言</label>
+      <select id="asrLanguage">
+        <option value="auto">自动检测（中英双语推荐）</option>
+        <option value="zh">强制中文（中英混输）</option>
+        <option value="en">纯英文</option>
+        <option value="yue">粤语</option>
+      </select>
+    </div>
+
+    <div id="idleUnloadRow" class="row">
+      <label>闲置卸载 (秒)</label>
+      <div class="inline">
+        <input id="idleUnloadSec" type="number" min="0" max="86400" step="60" />
+        <span class="hint">0=常驻；600=闲置10分钟释放内存</span>
+      </div>
+    </div>
+
+    <div class="row">
+      <label>去掉末尾句号</label>
+      <div class="inline">
+        <input id="stripTrailingPeriod" type="checkbox" style="width:auto;" />
+        <span class="hint">仅剥离句尾“。”（聊天习惯开启，保留模型原生标点请取消）</span>
+      </div>
+    </div>
+
+    <div class="prompt-header">
+      <label>热词词库 (hotwords.txt，零重启生效)</label>
+      <span class="hint" id="hotwordsHint">每行一个词</span>
+    </div>
+    <textarea id="hotwordsText" placeholder="每行一个常用专词或英文缩写，如：&#10;黑盒&#10;合入&#10;PR"></textarea>
   </div>
 
-  <div class="row">
-    <label>上屏粘贴方式</label>
-    <select id="pasteShortcut">
-      <option value="ctrl+v">Ctrl + V（通用应用）</option>
-      <option value="ctrl+shift+v">Ctrl + Shift + V（终端专用）</option>
-    </select>
-  </div>
+  <div class="section">
+    <div class="section-title">
+      <span>AI 润色（可选）</span>
+      <span class="section-sub">大模型二次纠错</span>
+    </div>
 
-  <div class="row">
-    <label>状态提示方式</label>
-    <select id="notifyMode">
-      <option value="hud">底部半透明胶囊 + 轻提示音</option>
-      <option value="osd">KDE 原生底部 OSD + 轻提示音</option>
-      <option value="sound">仅轻提示音（无弹窗）</option>
-      <option value="errors_only">完全静音（仅报错弹窗）</option>
-      <option value="off">全部关闭</option>
-    </select>
-  </div>
+    <div class="row">
+      <label>启用 AI 润色</label>
+      <div class="inline">
+        <input id="polishEnabled" type="checkbox" style="width:auto;" />
+        <span class="hint">默认关闭；1.7B 等强识别模型可直接原样输出</span>
+      </div>
+    </div>
 
-  <div class="row">
-    <label>胶囊距底边 (%)</label>
-    <div class="range-wrap">
-      <input id="hudBottom" type="range" min="5" max="35" step="1" value="12" />
-      <span class="range-val" id="hudBottomVal">12%</span>
+    <div id="polishFields" class="subpanel" style="display:none;">
+      <div class="row">
+        <label>LLM 接口地址</label>
+        <input id="baseUrl" type="text" placeholder="http://127.0.0.1:1234/v1" />
+      </div>
+      <div class="row">
+        <label>API Key</label>
+        <div class="inline">
+          <input id="apiKey" type="password" />
+          <button id="toggleKeyBtn" type="button">显示</button>
+        </div>
+      </div>
+      <div class="row">
+        <label>模型名称</label>
+        <div class="inline">
+          <input id="modelName" type="text" list="modelList" placeholder="留空自动检测" />
+          <datalist id="modelList"></datalist>
+          <button id="detectBtn" type="button">检测</button>
+        </div>
+      </div>
+      <div class="prompt-header">
+        <label>系统提示词 (Prompt)</label>
+        <button id="resetPromptBtn" type="button">恢复默认</button>
+      </div>
+      <textarea id="systemPrompt"></textarea>
     </div>
   </div>
-
-  <div class="row">
-    <label>AI 长句润色</label>
-    <div class="inline">
-      <input id="polishEnabled" type="checkbox" style="width:auto;" />
-      <span style="color:var(--muted);font-size:13px;">启用本地大模型润色</span>
-    </div>
-  </div>
-
-  <div class="row">
-    <label>LLM 接口地址</label>
-    <input id="baseUrl" type="text" placeholder="http://127.0.0.1:1234/v1" />
-  </div>
-
-  <div class="row">
-    <label>LLM 凭据 (API Key)</label>
-    <div class="inline">
-      <input id="apiKey" type="password" />
-      <button id="toggleKeyBtn" type="button">显示</button>
-    </div>
-  </div>
-
-  <div class="row">
-    <label>LLM 模型名称</label>
-    <div class="inline">
-      <input id="modelName" type="text" list="modelList" placeholder="留空自动检测当前模型" />
-      <datalist id="modelList"></datalist>
-      <button id="detectBtn" type="button">自动检测</button>
-    </div>
-  </div>
-
-  <div class="row">
-    <label>润色最短字数</label>
-    <input id="minChars" type="number" min="1" max="50" value="10" />
-  </div>
-
-  <div class="row">
-    <label>行业/领域标签</label>
-    <div class="tags" id="domainTags">
-      <button type="button" class="tag-btn" data-domain="it">IT / 软件开发</button>
-      <button type="button" class="tag-btn" data-domain="finance">金融 / 财经</button>
-      <button type="button" class="tag-btn" data-domain="office">日常办公</button>
-      <button type="button" class="tag-btn" data-domain="science">学术科研</button>
-      <button type="button" class="tag-btn" data-domain="medical">医学 / 健康</button>
-      <button type="button" class="tag-btn" data-domain="legal">法律 / 合规</button>
-    </div>
-  </div>
-
-  <div class="row">
-    <label>常用热词 / 专有名词</label>
-    <input id="glossary" type="text" placeholder="如：Bazzite, Wayland, KWin, star-ferry, SenseVoice" />
-  </div>
-
-  <div class="row">
-    <label>日志级别</label>
-    <select id="logLevel">
-      <option value="error">Error（仅错误，最精简）</option>
-      <option value="warn">Warn（警告与错误）</option>
-      <option value="info">Info（常规状态，推荐）</option>
-      <option value="debug">Debug（详尽调试）</option>
-    </select>
-  </div>
-
-  <div class="row">
-    <label>隐私日志保护</label>
-    <div class="inline">
-      <input id="logTranscript" type="checkbox" style="width:auto;" />
-      <span style="color:var(--muted);font-size:13px;">记录语音识别原文（默认关闭，防止敏感信息落盘）</span>
-    </div>
-  </div>
-
-  <div class="prompt-header">
-    <label>润色系统提示词 (Prompt)</label>
-    <button id="resetPromptBtn" type="button">恢复默认</button>
-  </div>
-  <textarea id="systemPrompt"></textarea>
 
   <div class="footer">
     <span class="status" id="status"></span>
@@ -263,6 +341,7 @@
 
 <script>
 const DEFAULT_PROMPT = __DEFAULT_PROMPT__;
+const SESSION_TOKEN = __SESSION_TOKEN__;
 const CODE_MAP = {
   AltRight: "KEY_RIGHTALT",
   AltLeft: "KEY_LEFTALT",
@@ -282,21 +361,79 @@ const CODE_MAP = {
   ContextMenu: "KEY_MENU",
   F1: "KEY_F1", F2: "KEY_F2", F3: "KEY_F3", F4: "KEY_F4",
   F5: "KEY_F5", F6: "KEY_F6", F7: "KEY_F7", F8: "KEY_F8",
-  F9: "KEY_F9", F10: "KEY_F10", F11: "KEY_F11", F12: "KEY_F12"
+  F9: "KEY_F9", F10: "KEY_F10", F11: "KEY_F11", F12: "KEY_F12",
+  F13: "KEY_F13", F14: "KEY_F14", F15: "KEY_F15", F16: "KEY_F16",
+  F17: "KEY_F17", F18: "KEY_F18", F19: "KEY_F19", F20: "KEY_F20",
+  F21: "KEY_F21", F22: "KEY_F22", F23: "KEY_F23", F24: "KEY_F24"
 };
 const CONFLICT = new Set(["Escape", "Enter", "Space", "Tab", "Backspace", "MetaLeft", "MetaRight"]);
 
 const el = id => document.getElementById(id);
 let recording = false;
 
-el("hudBottom").addEventListener("input", () => {
-  el("hudBottomVal").textContent = el("hudBottom").value + "%";
+function apiHeaders(extra) {
+  return Object.assign({"X-Session-Token": SESSION_TOKEN}, extra || {});
+}
+
+function toggleConditionalPanels() {
+  const engine = el("asrEngine").value;
+  const isHTTP = engine === "http-asr";
+  const proto = el("httpProtocol").value;
+  const httpURL = el("httpBaseUrl").value.trim().replace(/\/+$/, "").toLowerCase();
+  const effectiveHTTPProto = (proto === "auto")
+    ? (httpURL.endsWith("/inference") ? "whisper" : (httpURL.endsWith("/audio/transcriptions") ? "openai" : "llama-chat"))
+    : proto;
+  const hasHTTPAuth = el("httpModel").value.trim() !== "" || el("httpApiKey").value.trim() !== "";
+  el("httpAsrFields").style.display = isHTTP ? "block" : "none";
+  el("httpAuthFields").style.display = (isHTTP && (proto === "openai" || hasHTTPAuth)) ? "block" : "none";
+  el("asrLanguageRow").style.display = (isHTTP && effectiveHTTPProto === "llama-chat") ? "none" : "grid";
+  el("idleUnloadRow").style.display = isHTTP ? "none" : "grid";
+  el("hotwordsHint").textContent = engine === "sensevoice" ? "SenseVoice 不支持热词；Qwen3-ASR / HTTP ASR 生效" : "每行一个词";
+  el("polishFields").style.display = el("polishEnabled").checked ? "block" : "none";
+}
+
+el("asrEngine").addEventListener("change", toggleConditionalPanels);
+el("httpProtocol").addEventListener("change", toggleConditionalPanels);
+el("httpBaseUrl").addEventListener("input", toggleConditionalPanels);
+el("polishEnabled").addEventListener("change", toggleConditionalPanels);
+
+function bindSecretToggle(btnId, inputId) {
+  el(btnId).addEventListener("click", () => {
+    const inp = el(inputId);
+    inp.type = inp.type === "password" ? "text" : "password";
+    el(btnId).textContent = inp.type === "password" ? "显示" : "隐藏";
+  });
+}
+
+bindSecretToggle("toggleHttpKeyBtn", "httpApiKey");
+bindSecretToggle("toggleKeyBtn", "apiKey");
+
+el("hotkeyPreset").addEventListener("change", () => {
+  const val = el("hotkeyPreset").value;
+  if (val) {
+    el("hotkeyKey").value = val;
+    el("status").textContent = "已选择快捷键: " + val;
+  }
 });
 
-el("toggleKeyBtn").addEventListener("click", () => {
-  const inp = el("apiKey");
-  inp.type = inp.type === "password" ? "text" : "password";
-  el("toggleKeyBtn").textContent = inp.type === "password" ? "显示" : "隐藏";
+el("testHttpAsrBtn").addEventListener("click", async () => {
+  el("status").textContent = "正在检测 HTTP ASR 连接...";
+  try {
+    const res = await fetch("/api/check-http-asr", {
+      method: "POST",
+      headers: apiHeaders({"Content-Type": "application/json"}),
+      body: JSON.stringify({
+        http_base_url: el("httpBaseUrl").value.trim(),
+        http_protocol: el("httpProtocol").value,
+        http_api_key: el("httpApiKey").value.trim()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "连接失败");
+    el("status").textContent = "✅ " + (data.message || "HTTP ASR 服务连接正常");
+  } catch (err) {
+    el("status").textContent = "❌ 连接失败: " + err.message;
+  }
 });
 
 el("resetPromptBtn").addEventListener("click", () => {
@@ -306,7 +443,7 @@ el("resetPromptBtn").addEventListener("click", () => {
 function setRecording(on) {
   recording = on;
   const btn = el("recordBtn");
-  btn.textContent = on ? "请按键 (Esc 取消)..." : "录制快捷键";
+  btn.textContent = on ? "请按键..." : "录制";
   btn.classList.toggle("recording", on);
 }
 
@@ -329,10 +466,11 @@ window.addEventListener("keydown", (e) => {
   const mapped = CODE_MAP[e.code];
   if (!mapped) {
     setRecording(false);
-    el("status").textContent = "⚠️ 建议使用 右Alt、右Ctrl、F8~F12、CapsLock 等功能键";
+    el("status").textContent = "⚠️ 建议使用 右Alt、右Ctrl、F13~F24、CapsLock 等功能键";
     return;
   }
   el("hotkeyKey").value = mapped;
+  el("hotkeyPreset").value = mapped;
   setRecording(false);
   el("status").textContent = "已录制快捷键: " + mapped;
 }, true);
@@ -342,7 +480,7 @@ el("detectBtn").addEventListener("click", async () => {
   try {
     const res = await fetch("/api/models", {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: apiHeaders({"Content-Type": "application/json"}),
       body: JSON.stringify({
         base_url: el("baseUrl").value.trim(),
         api_key: el("apiKey").value.trim()
@@ -359,7 +497,7 @@ el("detectBtn").addEventListener("click", async () => {
     });
     if (data.models && data.models.length > 0) {
       el("modelName").value = data.models[0];
-      el("status").textContent = "✅ 检测到 " + data.models.length + " 个模型，已选中: " + data.models[0];
+      el("status").textContent = "✅ 已选中模型: " + data.models[0];
     } else {
       el("status").textContent = "⚠️ 接口可通，但未检测到已加载的对话模型";
     }
@@ -368,42 +506,60 @@ el("detectBtn").addEventListener("click", async () => {
   }
 });
 
-document.querySelectorAll("#domainTags .tag-btn").forEach(btn => {
-  btn.addEventListener("click", () => btn.classList.toggle("active"));
-});
-
-el("closeBtn").addEventListener("click", () => {
+el("closeBtn").addEventListener("click", async () => {
+  try {
+    await fetch("/api/close", { method: "POST", headers: apiHeaders() });
+  } catch (_) {}
   window.open("", "_self");
   window.close();
   setTimeout(() => {
-    el("status").textContent = "若浏览器拦截自动关闭，请按 Ctrl+W 关闭此标签页";
-  }, 150);
+    el("status").textContent = "设置服务已关闭，请关闭此标签页";
+  }, 120);
 });
 
+function populateEngineSelect(engines, selectedMain) {
+  const mainSel = el("asrEngine");
+  mainSel.innerHTML = "";
+  let firstInstalled = "";
+
+  (engines || []).forEach(item => {
+    const opt = document.createElement("option");
+    opt.value = item.id;
+    opt.textContent = item.installed ? item.display_name : (item.display_name + "（未安装模型）");
+    mainSel.appendChild(opt);
+    if (item.installed && !firstInstalled) firstInstalled = item.id;
+  });
+
+  mainSel.value = selectedMain || firstInstalled;
+  if (!mainSel.value && firstInstalled) mainSel.value = firstInstalled;
+}
+
 el("saveBtn").addEventListener("click", async () => {
-  const domains = Array.from(document.querySelectorAll("#domainTags .tag-btn.active"))
-    .map(b => b.dataset.domain);
   const payload = {
     hotkey_key: el("hotkeyKey").value.trim(),
     hotkey_mode: el("hotkeyMode").value,
     paste_shortcut: el("pasteShortcut").value,
+    restore_clipboard: el("restoreClipboard").checked,
     notify_mode: el("notifyMode").value,
-    hud_bottom_percent: Number(el("hudBottom").value),
+    asr_engine: el("asrEngine").value,
+    asr_language: el("asrLanguage").value,
+    idle_unload_sec: Math.max(0, Number(el("idleUnloadSec").value) || 0),
+    http_base_url: el("httpBaseUrl").value.trim(),
+    http_protocol: el("httpProtocol").value,
+    http_model: el("httpModel").value.trim(),
+    http_api_key: el("httpApiKey").value.trim(),
+    hotwords_text: el("hotwordsText").value,
+    strip_trailing_period: el("stripTrailingPeriod").checked,
     polish_enabled: el("polishEnabled").checked,
     base_url: el("baseUrl").value.trim(),
     api_key: el("apiKey").value.trim(),
     model: el("modelName").value.trim(),
-    min_chars_for_llm: Number(el("minChars").value) || 10,
-    domains,
-    glossary: el("glossary").value.trim(),
-    log_level: el("logLevel").value,
-    log_transcript: el("logTranscript").checked,
     system_prompt: el("systemPrompt").value.trim()
   };
   el("status").textContent = "正在保存...";
   const res = await fetch("/api/save", {
     method: "POST",
-    headers: {"Content-Type": "application/json"},
+    headers: apiHeaders({"Content-Type": "application/json"}),
     body: JSON.stringify(payload)
   });
   const data = await res.json();
@@ -411,28 +567,33 @@ el("saveBtn").addEventListener("click", async () => {
 });
 
 (async function init() {
-  const res = await fetch("/api/config");
+  const res = await fetch("/api/config", { headers: apiHeaders() });
   const cfg = await res.json();
-  el("hotkeyKey").value = cfg.hotkey.key || "KEY_RIGHTALT";
+  const hk = cfg.hotkey.key || "KEY_RIGHTALT";
+  el("hotkeyKey").value = hk;
+  el("hotkeyPreset").value = hk;
   el("hotkeyMode").value = cfg.hotkey.mode || "push_to_talk";
   el("pasteShortcut").value = cfg.injector.paste_shortcut || "ctrl+v";
+  el("restoreClipboard").checked = !!cfg.injector.restore_clipboard;
   el("notifyMode").value = cfg.notify.mode || "hud";
-  const pct = cfg.notify.hud_bottom_percent || 12;
-  el("hudBottom").value = pct;
-  el("hudBottomVal").textContent = pct + "%";
-  el("polishEnabled").checked = !!cfg.polish.enabled;
-  el("baseUrl").value = cfg.polish.base_url || "http://127.0.0.1:1234/v1";
-  el("apiKey").value = cfg.polish.api_key || "";
-  el("modelName").value = cfg.polish.model || "";
-  el("minChars").value = cfg.polish.min_chars_for_llm || 10;
-  const activeDomains = new Set(cfg.polish.domains || []);
-  document.querySelectorAll("#domainTags .tag-btn").forEach(btn => {
-    btn.classList.toggle("active", activeDomains.has(btn.dataset.domain));
-  });
-  el("glossary").value = cfg.polish.glossary || "";
-  el("logLevel").value = (cfg.logging && cfg.logging.level) || "info";
-  el("logTranscript").checked = !!(cfg.logging && cfg.logging.log_transcript);
-  el("systemPrompt").value = cfg.polish.system_prompt || DEFAULT_PROMPT;
+
+  populateEngineSelect(cfg.engines, cfg.asr && cfg.asr.engine);
+  el("asrLanguage").value = (cfg.asr && cfg.asr.language) || "auto";
+  el("idleUnloadSec").value = (cfg.asr && typeof cfg.asr.idle_unload_sec === "number") ? cfg.asr.idle_unload_sec : 600;
+  el("httpBaseUrl").value = (cfg.asr && cfg.asr.http_base_url) || "http://127.0.0.1:8178";
+  el("httpProtocol").value = (cfg.asr && cfg.asr.http_protocol) || "auto";
+  el("httpModel").value = (cfg.asr && cfg.asr.http_model) || "";
+  el("httpApiKey").value = (cfg.asr && cfg.asr.http_api_key) || "";
+  el("hotwordsText").value = cfg.hotwords_text || "";
+  el("stripTrailingPeriod").checked = !!(cfg.polish && cfg.polish.strip_trailing_period);
+
+  el("polishEnabled").checked = !!(cfg.polish && cfg.polish.enabled);
+  el("baseUrl").value = (cfg.polish && cfg.polish.base_url) || "http://127.0.0.1:1234/v1";
+  el("apiKey").value = (cfg.polish && cfg.polish.api_key) || "";
+  el("modelName").value = (cfg.polish && cfg.polish.model) || "";
+  el("systemPrompt").value = (cfg.polish && cfg.polish.system_prompt) || DEFAULT_PROMPT;
+
+  toggleConditionalPanels();
 })();
 </script>
 </body>
