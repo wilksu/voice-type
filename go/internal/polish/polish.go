@@ -23,43 +23,17 @@ const DefaultSystemPrompt = "你是语音输入法（ASR）文本纠错与标点
 
 const defaultFailureCooldown = 30 * time.Second
 
-var DomainHints = map[string]string{
-	"it":      "IT/软件开发（重点修正编程与系统术语同音/谐音，如 Go语言/Rust/Python/Docker/Dock/token/systemd/Wayland/API/依赖/预装/拟物/网页/容器/镜像）",
-	"finance": "金融/财经（重点修正量化、回撤、估值、年化、K线、ETF、流动性、套利、风控等专业术语）",
-	"office":  "日常办公/沟通（重点修正高频同音字如的/地/得、在/再、做/作、预装/弹通知，保持口语自然）",
-	"science": "学术科研（重点保留英文专业词汇、公式概念与严谨书面语序）",
-	"medical": "医学/健康（重点修正疾病、药品、检查指标等医学名词同音字）",
-	"legal":   "法律/合规（重点保持法条、合同、权责条款的严谨用词）",
-}
-
-func BuildSystemPrompt(cfg config.PolishConfig) string {
+// BuildSystemPrompt builds the LLM system prompt, optionally appending active
+// hotwords from hotwords.txt as terminology hints.
+func BuildSystemPrompt(cfg config.PolishConfig, hotwords []string) string {
 	base := strings.TrimSpace(cfg.SystemPrompt)
 	if base == "" {
 		base = DefaultSystemPrompt
 	}
-
-	var extras []string
-	if len(cfg.Domains) > 0 {
-		var hints []string
-		for _, d := range cfg.Domains {
-			if h, ok := DomainHints[d]; ok {
-				hints = append(hints, h)
-			} else if strings.TrimSpace(d) != "" {
-				hints = append(hints, d)
-			}
-		}
-		if len(hints) > 0 {
-			extras = append(extras, "当前偏好领域："+strings.Join(hints, "；")+"。")
-		}
-	}
-	if g := strings.TrimSpace(cfg.Glossary); g != "" {
-		extras = append(extras, "优先保留/纠正为以下常用专有名词："+g+"。")
-	}
-
-	if len(extras) == 0 {
+	if len(hotwords) == 0 {
 		return base
 	}
-	return base + "\n" + strings.Join(extras, "\n")
+	return base + "\n优先保留/纠正为以下常用专有名词：" + strings.Join(hotwords, ", ") + "。"
 }
 
 var (
@@ -136,12 +110,13 @@ func StripTrailingPeriod(text string) string {
 }
 
 type DoubaoPolisher struct {
-	cfg           config.PolishConfig
-	client        *http.Client
-	mu            sync.Mutex
-	resolvedModel string
-	cooldownUntil time.Time
-	cooldownDur   time.Duration
+	cfg              config.PolishConfig
+	client           *http.Client
+	mu               sync.Mutex
+	resolvedModel    string
+	cooldownUntil    time.Time
+	cooldownDur      time.Duration
+	hotwordsProvider func() []string
 }
 
 func NewDoubaoPolisher(cfg config.PolishConfig) *DoubaoPolisher {
@@ -155,6 +130,12 @@ func NewDoubaoPolisher(cfg config.PolishConfig) *DoubaoPolisher {
 		client:        &http.Client{Timeout: timeout},
 		cooldownDur:   defaultFailureCooldown,
 	}
+}
+
+func (p *DoubaoPolisher) SetHotwordsProvider(fn func() []string) {
+	p.mu.Lock()
+	p.hotwordsProvider = fn
+	p.mu.Unlock()
 }
 
 func (p *DoubaoPolisher) baseURL() string {
@@ -246,29 +227,6 @@ func (p *DoubaoPolisher) ResolveModel() string {
 	return ""
 }
 
-// ApplyLocalRules runs fast 0ms hotword replacements without altering punctuation.
-func ApplyLocalRules(text, replacements string) string {
-	out := strings.TrimSpace(text)
-	if out == "" {
-		return ""
-	}
-	if strings.TrimSpace(replacements) != "" {
-		normalized := strings.ReplaceAll(replacements, "\n", ",")
-		for _, pair := range strings.Split(normalized, ",") {
-			kv := strings.SplitN(strings.TrimSpace(pair), "=", 2)
-			if len(kv) != 2 {
-				continue
-			}
-			from := strings.TrimSpace(kv[0])
-			to := strings.TrimSpace(kv[1])
-			if from != "" && to != "" {
-				out = strings.ReplaceAll(out, from, to)
-			}
-		}
-	}
-	return strings.TrimSpace(out)
-}
-
 func (p *DoubaoPolisher) Polish(text string) string {
 	res, _ := p.PolishDetailed(text)
 	return res
@@ -282,7 +240,7 @@ func (p *DoubaoPolisher) finalizeOutput(out, status string) (string, string) {
 }
 
 func (p *DoubaoPolisher) PolishDetailed(text string) (string, string) {
-	raw := ApplyLocalRules(text, p.cfg.Replacements)
+	raw := strings.TrimSpace(text)
 	if raw == "" || !p.cfg.Enabled {
 		return p.finalizeOutput(raw, "disabled")
 	}
@@ -299,7 +257,14 @@ func (p *DoubaoPolisher) PolishDetailed(text string) (string, string) {
 		return p.finalizeOutput(raw, "no_model")
 	}
 
-	sysPrompt := BuildSystemPrompt(p.cfg)
+	p.mu.Lock()
+	hwFn := p.hotwordsProvider
+	p.mu.Unlock()
+	var hw []string
+	if hwFn != nil {
+		hw = hwFn()
+	}
+	sysPrompt := BuildSystemPrompt(p.cfg, hw)
 
 	maxTokens := len([]rune(raw))*4 + 512
 	if maxTokens < 768 {

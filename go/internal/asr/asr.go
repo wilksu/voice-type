@@ -14,6 +14,7 @@ import (
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 
 	"voice-type/internal/config"
+	"voice-type/internal/logger"
 )
 
 const (
@@ -30,7 +31,9 @@ const (
 var (
 	errRecognizerClosed = errors.New("recognizer is closed")
 	senseVoiceTagRe     = regexp.MustCompile(`<\|[^|]+\|>`)
+	thinkBlockRe        = regexp.MustCompile(`(?s)<think>.*?</think>`)
 	qwen3PrefixRe       = regexp.MustCompile(`(?s)^language\s+\S*?<asr_text>\s*`)
+	qwen3NoneOnlyRe     = regexp.MustCompile(`(?i)^language\s+none\s*$`)
 	multiSpaceRe        = regexp.MustCompile(`[ \t]+`)
 )
 
@@ -38,11 +41,37 @@ var (
 type Recognizer interface {
 	Load() error
 	Transcribe(samples []float32, sampleRate int) (string, error)
+	SetHotwordsProvider(fn func() string)
 	Unload() bool
 	Close()
 }
 
+// MapQwen3Language translates short config language codes to Qwen3-ASR's
+// expected full language names. Empty/"auto" returns "" so the model performs
+// automatic bilingual detection without forcing a language prefix.
+func MapQwen3Language(lang string) string {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "", "auto":
+		return ""
+	case "zh", "zh-cn", "zh-hans", "zh-en", "chinese":
+		return "Chinese"
+	case "en", "en-us", "en-gb", "english":
+		return "English"
+	case "yue", "cantonese":
+		return "Cantonese"
+	case "ja", "jp", "japanese":
+		return "Japanese"
+	case "ko", "kr", "korean":
+		return "Korean"
+	default:
+		return strings.TrimSpace(lang)
+	}
+}
+
 func NewRecognizer(cfg config.AsrConfig) Recognizer {
+	if strings.EqualFold(strings.TrimSpace(cfg.Engine), "http-asr") {
+		return NewHTTPASR(cfg)
+	}
 	return NewSherpaASR(cfg)
 }
 
@@ -55,14 +84,66 @@ func CleanSenseVoiceText(text string) string {
 // CleanASRText removes engine-specific control tags and prefixes (such as SenseVoice
 // <|...|> markers and Qwen3-ASR's "language X<asr_text>" header if leaked).
 func CleanASRText(engine, text string) string {
-	cleaned := CleanSenseVoiceText(text)
-	if strings.EqualFold(strings.TrimSpace(engine), "qwen3-asr") {
+	cleaned := thinkBlockRe.ReplaceAllString(text, "")
+	cleaned = CleanSenseVoiceText(cleaned)
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	if eng == "qwen3-asr" || eng == "http-asr" {
 		cleaned = qwen3PrefixRe.ReplaceAllString(cleaned, "")
 		cleaned = strings.ReplaceAll(cleaned, "<asr_text>", "")
+		if qwen3NoneOnlyRe.MatchString(strings.TrimSpace(cleaned)) {
+			return ""
+		}
 		cleaned = multiSpaceRe.ReplaceAllString(cleaned, " ")
 		cleaned = strings.TrimSpace(cleaned)
 	}
 	return cleaned
+}
+
+func stripPunctAndSpace(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+// isHotwordEchoHallucination detects a known Qwen3-ASR failure mode where
+// non-speech audio paired with forced language + system hotwords causes the
+// decoder to parrot >=2 consecutive hotwords verbatim from the prompt.
+func isHotwordEchoHallucination(text, hotwordsCSV string) bool {
+	if strings.TrimSpace(text) == "" || strings.TrimSpace(hotwordsCSV) == "" {
+		return false
+	}
+	normText := stripPunctAndSpace(text)
+	if normText == "" {
+		return false
+	}
+	var parts []string
+	for _, p := range strings.Split(hotwordsCSV, ",") {
+		if np := stripPunctAndSpace(p); np != "" {
+			parts = append(parts, np)
+		}
+	}
+	if len(parts) < 2 {
+		return false
+	}
+	// Check if normText equals the concatenation of >=2 consecutive prompt hotwords.
+	for i := 0; i < len(parts); i++ {
+		var acc strings.Builder
+		for j := i; j < len(parts); j++ {
+			acc.WriteString(parts[j])
+			if j-i+1 >= 2 && acc.String() == normText {
+				return true
+			}
+			if acc.Len() > len(normText) {
+				break
+			}
+		}
+	}
+	return false
 }
 
 func rms(samples []float32) float64 {
@@ -161,7 +242,15 @@ func findLowestEnergySplit(samples []float32, sampleRate, minSec, maxSec int) in
 // encoder/decoder models (preventing Qwen3-ASR KV-cache truncation). It prefers
 // natural >=300ms quiet pauses and falls back to the lowest-RMS 50ms frame in [14s, 19s].
 func SplitLongAudio(samples []float32, sampleRate int) [][]float32 {
-	if sampleRate <= 0 || len(samples) <= sampleRate*maxChunkSeconds {
+	return SplitLongAudioWithMax(samples, sampleRate, maxChunkSeconds)
+}
+
+// SplitLongAudioWithMax splits audio longer than maxSec into pause-aligned chunks.
+func SplitLongAudioWithMax(samples []float32, sampleRate, maxSec int) [][]float32 {
+	if maxSec <= 0 {
+		maxSec = maxChunkSeconds
+	}
+	if sampleRate <= 0 || len(samples) <= sampleRate*maxSec {
 		if len(samples) == 0 {
 			return nil
 		}
@@ -170,14 +259,28 @@ func SplitLongAudio(samples []float32, sampleRate int) [][]float32 {
 
 	var chunks [][]float32
 	rem := samples
-	maxSamples := sampleRate * maxChunkSeconds
+	maxSamples := sampleRate * maxSec
+	searchStart := maxSec - 8
+	if searchStart < 4 {
+		searchStart = maxSec / 2
+	}
+	fallbackStart := searchStart - 4
+	if fallbackStart < 2 {
+		fallbackStart = 2
+	}
+	forcedMin := maxSec - 4
+	if forcedMin < 4 {
+		forcedMin = maxSec / 2
+	}
+	forcedMax := maxSec + 1
+
 	for len(rem) > maxSamples {
-		split := findRightmostPause(rem, sampleRate, pauseSearchStartSec, maxChunkSeconds)
+		split := findRightmostPause(rem, sampleRate, searchStart, maxSec)
 		if split <= 0 {
-			split = findRightmostPause(rem, sampleRate, pauseFallbackSec, pauseSearchStartSec)
+			split = findRightmostPause(rem, sampleRate, fallbackStart, searchStart)
 		}
 		if split <= 0 {
-			split = findLowestEnergySplit(rem, sampleRate, forcedSplitMinSec, forcedSplitMaxSec)
+			split = findLowestEnergySplit(rem, sampleRate, forcedMin, forcedMax)
 		}
 		if split <= 0 || split >= len(rem) {
 			split = maxSamples
@@ -224,14 +327,21 @@ func joinTranscripts(parts []string) string {
 
 // SherpaASR implements Recognizer for sherpa-onnx offline models (SenseVoice and Qwen3-ASR).
 type SherpaASR struct {
-	cfg        config.AsrConfig
-	mu         sync.Mutex
-	closed     bool
-	recognizer *sherpa.OfflineRecognizer
+	cfg              config.AsrConfig
+	mu               sync.Mutex
+	closed           bool
+	recognizer       *sherpa.OfflineRecognizer
+	hotwordsProvider func() string
 }
 
 func NewSherpaASR(cfg config.AsrConfig) *SherpaASR {
 	return &SherpaASR{cfg: cfg}
+}
+
+func (a *SherpaASR) SetHotwordsProvider(fn func() string) {
+	a.mu.Lock()
+	a.hotwordsProvider = fn
+	a.mu.Unlock()
 }
 
 func firstExisting(dir string, names ...string) (string, bool) {
@@ -263,6 +373,7 @@ func (a *SherpaASR) resolveModelConfig() (sherpa.OfflineRecognizerConfig, error)
 
 	switch engine {
 	case "qwen3-asr":
+		recCfg.FeatConfig.FeatureDim = 128
 		encNames := []string{"encoder.int8.onnx", "encoder.onnx"}
 		decNames := []string{"decoder.int8.onnx", "decoder.onnx"}
 		if !a.cfg.UseInt8 {
@@ -354,18 +465,40 @@ func (a *SherpaASR) Close() {
 	}
 }
 
-func (a *SherpaASR) decodeChunkLocked(samples []float32, sampleRate int) string {
+func (a *SherpaASR) decodeStreamLocked(padded []float32, sampleRate int, hotwordsCSV string) string {
+	stream := sherpa.NewOfflineStream(a.recognizer)
+	defer sherpa.DeleteOfflineStream(stream)
+	if strings.EqualFold(strings.TrimSpace(a.cfg.Engine), "qwen3-asr") {
+		if hotwordsCSV != "" {
+			stream.SetOption("hotwords", hotwordsCSV)
+		}
+		if lang := MapQwen3Language(a.cfg.Language); lang != "" {
+			stream.SetOption("language", lang)
+		}
+	}
+	stream.AcceptWaveform(sampleRate, padded)
+	a.recognizer.Decode(stream)
+	res := stream.GetResult()
+	return CleanASRText(a.cfg.Engine, res.Text)
+}
+
+func (a *SherpaASR) decodeChunkLocked(samples []float32, sampleRate int, hotwordsCSV string) string {
 	// Pad 250ms silence before and after so short utterances don't clip edge phonemes
 	pad := sampleRate / 4
 	padded := make([]float32, len(samples)+pad*2)
 	copy(padded[pad:], samples)
 
-	stream := sherpa.NewOfflineStream(a.recognizer)
-	defer sherpa.DeleteOfflineStream(stream)
-	stream.AcceptWaveform(sampleRate, padded)
-	a.recognizer.Decode(stream)
-	res := stream.GetResult()
-	return CleanASRText(a.cfg.Engine, res.Text)
+	cleaned := a.decodeStreamLocked(padded, sampleRate, hotwordsCSV)
+	if strings.EqualFold(strings.TrimSpace(a.cfg.Engine), "qwen3-asr") && hotwordsCSV != "" {
+		if isHotwordEchoHallucination(cleaned, hotwordsCSV) {
+			logger.Infof("Qwen3-ASR echoed prompt hotwords; retrying without hotwords")
+			cleaned = a.decodeStreamLocked(padded, sampleRate, "")
+		} else if cleaned == "" {
+			logger.Infof("Qwen3-ASR returned empty with hotwords; retrying without hotwords")
+			cleaned = a.decodeStreamLocked(padded, sampleRate, "")
+		}
+	}
+	return cleaned
 }
 
 func (a *SherpaASR) Transcribe(samples []float32, sampleRate int) (string, error) {
@@ -379,13 +512,22 @@ func (a *SherpaASR) Transcribe(samples []float32, sampleRate int) (string, error
 	}
 
 	a.mu.Lock()
+	hwFn := a.hotwordsProvider
+	a.mu.Unlock()
+
+	var hotwordsCSV string
+	if hwFn != nil {
+		hotwordsCSV = strings.TrimSpace(hwFn())
+	}
+
+	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.loadLocked(); err != nil {
 		return "", err
 	}
 
 	if len(chunks) == 1 {
-		return a.decodeChunkLocked(chunks[0], sampleRate), nil
+		return a.decodeChunkLocked(chunks[0], sampleRate, hotwordsCSV), nil
 	}
 
 	var parts []string
@@ -393,7 +535,7 @@ func (a *SherpaASR) Transcribe(samples []float32, sampleRate int) (string, error
 		if !hasChunkSpeech(chunk, sampleRate) {
 			continue
 		}
-		if text := a.decodeChunkLocked(chunk, sampleRate); text != "" {
+		if text := a.decodeChunkLocked(chunk, sampleRate, hotwordsCSV); text != "" {
 			parts = append(parts, text)
 		}
 	}

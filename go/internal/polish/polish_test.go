@@ -3,6 +3,7 @@ package polish
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,20 +29,13 @@ func TestSanitizeGuardsExpansion(t *testing.T) {
 	}
 }
 
-func TestBuildSystemPromptWithDomainsAndGlossary(t *testing.T) {
-	got := BuildSystemPrompt(config.PolishConfig{
-		Domains:  []string{"it", "finance"},
-		Glossary: "Bazzite, Wayland, KWin",
-	})
-	if got == DefaultSystemPrompt {
-		t.Fatalf("expected domain & glossary hints in prompt")
+func TestBuildSystemPromptWithHotwords(t *testing.T) {
+	if got := BuildSystemPrompt(config.PolishConfig{}, nil); got != DefaultSystemPrompt {
+		t.Fatalf("expected default prompt when no hotwords given")
 	}
-}
-
-func TestApplyLocalRulesPreservesInternalPeriods(t *testing.T) {
-	got := ApplyLocalRules("够语言不错。技术战也很好。", "够语言=Go语言, 技术战=技术栈")
-	if got != "Go语言不错。技术栈也很好。" {
-		t.Fatalf("unexpected output: %q", got)
+	got := BuildSystemPrompt(config.PolishConfig{}, []string{"PR", "黑盒", "合入"})
+	if !strings.Contains(got, "PR, 黑盒, 合入") {
+		t.Fatalf("expected hotwords appended to prompt, got %q", got)
 	}
 }
 
@@ -82,7 +76,6 @@ func TestPolisherFallbackOnClosedServer(t *testing.T) {
 		t.Fatalf("unexpected fallback: got=%q status=%q", got, status)
 	}
 
-	// Subsequent call within cooldown skips immediately with cooldown_skip
 	got2, status2 := p.PolishDetailed("测试一下")
 	if status2 != "cooldown_skip" || got2 != "测试一下" {
 		t.Fatalf("expected cooldown_skip, got=%q status=%q", got2, status2)
@@ -136,6 +129,11 @@ func TestPolishDetailedStatuses(t *testing.T) {
 	p := NewDoubaoPolisher(config.PolishConfig{Enabled: false, StripTrailingPeriod: true})
 	if got, status := p.PolishDetailed("测试文本。"); got != "测试文本" || status != "disabled" {
 		t.Fatalf("unexpected disabled status: %q %q", got, status)
+	}
+
+	pKeep := NewDoubaoPolisher(config.PolishConfig{Enabled: false, StripTrailingPeriod: false})
+	if got, status := pKeep.PolishDetailed("测试文本。"); got != "测试文本。" || status != "disabled" {
+		t.Fatalf("unexpected disabled keep status: %q %q", got, status)
 	}
 
 	p2 := NewDoubaoPolisher(config.PolishConfig{Enabled: true, MinCharsForLLM: 10})

@@ -12,6 +12,7 @@ import (
 	"voice-type/internal/audio"
 	"voice-type/internal/config"
 	"voice-type/internal/hotkey"
+	"voice-type/internal/hotwords"
 	"voice-type/internal/injector"
 	"voice-type/internal/logger"
 	"voice-type/internal/notify"
@@ -140,6 +141,7 @@ type VoiceTypeApp struct {
 	cfg      config.AppConfig
 	recorder *audio.PipeWireRecorder
 	asr      asr.Recognizer
+	hotwords *hotwords.Store
 	polisher *polish.DoubaoPolisher
 	injector *injector.WaylandTextInjector
 	notifier *notify.StatusNotifier
@@ -164,19 +166,56 @@ func New(cfgPath string, cfg config.AppConfig) *VoiceTypeApp {
 	rec := audio.NewPipeWireRecorder(audio.SampleRate)
 	rec.SetPreRollMs(cfg.Hotkey.PreRollMs)
 
+	hwStore := hotwords.NewStore(cfg.Asr.ResolvedHotwordsFile())
+	asrRec := asr.NewRecognizer(cfg.Asr)
+	polisher := polish.NewDoubaoPolisher(cfg.Polish)
+
 	app := &VoiceTypeApp{
 		cfgPath:  cfgPath,
 		cfg:      cfg,
 		recorder: rec,
-		asr:      asr.NewRecognizer(cfg.Asr),
-		polisher: polish.NewDoubaoPolisher(cfg.Polish),
+		asr:      asrRec,
+		hotwords: hwStore,
+		polisher: polisher,
 		injector: injector.NewWaylandTextInjector(cfg.Injector),
 		notifier: notify.NewStatusNotifier(cfg.Notify),
 		reloadCh: make(chan struct{}, 1),
 	}
+	app.wireASRHotwords(asrRec)
+	app.wirePolisherHotwords(polisher)
 	app.enabled.Store(true)
 	app.polishEnabled.Store(cfg.Polish.Enabled)
 	return app
+}
+
+func (a *VoiceTypeApp) wireASRHotwords(rec asr.Recognizer) {
+	if rec == nil {
+		return
+	}
+	rec.SetHotwordsProvider(func() string {
+		a.mu.Lock()
+		store := a.hotwords
+		a.mu.Unlock()
+		if store == nil {
+			return ""
+		}
+		return store.CSV(hotwords.DefaultMaxHotwords)
+	})
+}
+
+func (a *VoiceTypeApp) wirePolisherHotwords(pol *polish.DoubaoPolisher) {
+	if pol == nil {
+		return
+	}
+	pol.SetHotwordsProvider(func() []string {
+		a.mu.Lock()
+		store := a.hotwords
+		a.mu.Unlock()
+		if store == nil {
+			return nil
+		}
+		return store.Words(hotwords.DefaultMaxHotwords)
+	})
 }
 
 func (a *VoiceTypeApp) cancelIdleUnload() {
@@ -485,10 +524,12 @@ func (a *VoiceTypeApp) Run() error {
 	a.mu.Lock()
 	cfg := a.cfg
 	a.mu.Unlock()
-	logger.Infof("Starting voice-type (engine=%s threads=%d hotkey=%s/%s pre_roll=%dms min_dur=%.2fs max_dur=%.0fs paste=%s paste_delay=%dms restore=%t restore_delay=%dms notify=%s polish=%t idle_unload=%ds log_level=%s log_transcript=%t)",
-		cfg.Asr.Engine, cfg.Asr.EffectiveNumThreads(), cfg.Hotkey.Key, cfg.Hotkey.Mode, cfg.Hotkey.PreRollMs, cfg.Hotkey.MinDurationSec, cfg.Hotkey.MaxDurationSec,
+	logger.Infof("Starting voice-type (engine=%s threads=%d http_url=%s proto=%s hotkey=%s/%s pre_roll=%dms min_dur=%.2fs max_dur=%.0fs paste=%s paste_delay=%dms restore=%t restore_delay=%dms notify=%s polish=%t strip_period=%t idle_unload=%ds log_level=%s log_transcript=%t)",
+		cfg.Asr.Engine, cfg.Asr.EffectiveNumThreads(), cfg.Asr.HTTPBaseURL, cfg.Asr.HTTPProtocol,
+		cfg.Hotkey.Key, cfg.Hotkey.Mode, cfg.Hotkey.PreRollMs, cfg.Hotkey.MinDurationSec, cfg.Hotkey.MaxDurationSec,
 		cfg.Injector.PasteShortcut, cfg.Injector.PasteDelayMs, cfg.Injector.RestoreClipboard, cfg.Injector.RestoreDelayMs,
-		cfg.Notify.Mode, cfg.Polish.Enabled, cfg.Asr.IdleUnloadSec, cfg.Logging.Level, cfg.Logging.LogTranscript)
+		cfg.Notify.Mode, cfg.Polish.Enabled, cfg.Polish.StripTrailingPeriod,
+		cfg.Asr.IdleUnloadSec, cfg.Logging.Level, cfg.Logging.LogTranscript)
 
 	if missing := a.injector.CheckDependencies(); len(missing) > 0 {
 		return fmt.Errorf("missing system tools: %s", strings.Join(missing, ", "))
@@ -528,7 +569,9 @@ func (a *VoiceTypeApp) Run() error {
 			a.mu.Lock()
 			a.cfg.Polish.Enabled = enabled
 			cfgCopy := a.cfg
-			a.polisher = polish.NewDoubaoPolisher(a.cfg.Polish)
+			pol := polish.NewDoubaoPolisher(a.cfg.Polish)
+			a.wirePolisherHotwords(pol)
+			a.polisher = pol
 			a.mu.Unlock()
 			if err := config.Save(a.cfgPath, cfgCopy); err != nil {
 				logger.Warnf("Failed to persist polish toggle to config: %v", err)
@@ -600,7 +643,11 @@ func (a *VoiceTypeApp) Reload() {
 	oldNotifier := a.notifier
 	a.notifier = notify.NewStatusNotifier(cfg.Notify)
 	a.polisher = polish.NewDoubaoPolisher(cfg.Polish)
+	a.wirePolisherHotwords(a.polisher)
 	a.injector.UpdateConfig(cfg.Injector)
+	if a.hotwords != nil {
+		a.hotwords.UpdatePath(cfg.Asr.ResolvedHotwordsFile())
+	}
 
 	var oldAsr asr.Recognizer
 	if cfg.Asr.Engine != oldAsrCfg.Engine ||
@@ -608,9 +655,15 @@ func (a *VoiceTypeApp) Reload() {
 		cfg.Asr.Language != oldAsrCfg.Language ||
 		cfg.Asr.UseITN != oldAsrCfg.UseITN ||
 		cfg.Asr.UseInt8 != oldAsrCfg.UseInt8 ||
-		cfg.Asr.EffectiveNumThreads() != oldAsrCfg.EffectiveNumThreads() {
+		cfg.Asr.EffectiveNumThreads() != oldAsrCfg.EffectiveNumThreads() ||
+		cfg.Asr.HTTPBaseURL != oldAsrCfg.HTTPBaseURL ||
+		cfg.Asr.HTTPProtocol != oldAsrCfg.HTTPProtocol ||
+		cfg.Asr.HTTPModel != oldAsrCfg.HTTPModel ||
+		cfg.Asr.HTTPAPIKey != oldAsrCfg.HTTPAPIKey ||
+		cfg.Asr.HTTPTimeoutSec != oldAsrCfg.HTTPTimeoutSec {
 		oldAsr = a.asr
 		a.asr = asr.NewRecognizer(cfg.Asr)
+		a.wireASRHotwords(a.asr)
 	}
 	newAsr := a.asr
 	oldListener := a.listener

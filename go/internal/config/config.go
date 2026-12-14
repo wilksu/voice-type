@@ -12,8 +12,12 @@ import (
 
 const (
 	DefaultConfigRel          = ".config/voice-type/config.json"
+	DefaultHotwordsRel        = ".config/voice-type/hotwords.txt"
 	DefaultSenseVoiceModelRel = ".local/share/voice-type/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
 	DefaultQwen3ASRModelRel   = ".local/share/voice-type/models/sherpa-onnx-qwen3-asr-0.6B-int8"
+	DefaultQwen3ASRGGUFRel    = ".local/share/voice-type/models/qwen3-asr-1.7b-gguf"
+	DefaultQwen3ASRGGUFModel  = "Qwen3-ASR-1.7B-Q8_0.gguf"
+	DefaultQwen3ASRGGUFMMProj = "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"
 	DefaultModelRel           = DefaultSenseVoiceModelRel
 )
 
@@ -26,36 +30,54 @@ type HotkeyConfig struct {
 }
 
 type AsrConfig struct {
-	Engine        string `json:"engine"` // "sensevoice" | "qwen3-asr"
-	ModelDir      string `json:"model_dir"`
-	NumThreads    int    `json:"num_threads"` // 0 = auto (adaptive to CPU cores & RAM)
-	Language      string `json:"language"`
-	UseITN        bool   `json:"use_itn"`
-	UseInt8       bool   `json:"use_int8"`
-	IdleUnloadSec int    `json:"idle_unload_sec"` // Unload idle ASR model after N seconds (0 = keep loaded)
+	Engine         string  `json:"engine"` // "sensevoice" | "qwen3-asr" | "http-asr"
+	ModelDir       string  `json:"model_dir"`
+	NumThreads     int     `json:"num_threads"` // 0 = auto (adaptive to CPU cores & RAM)
+	Language       string  `json:"language"`
+	UseITN         bool    `json:"use_itn"`
+	UseInt8        bool    `json:"use_int8"`
+	IdleUnloadSec  int     `json:"idle_unload_sec"`           // Unload idle local ASR model after N seconds (0 = keep loaded)
+	HotwordsFile   string  `json:"hotwords_file,omitempty"`   // Plain hotwords list (~/.config/voice-type/hotwords.txt)
+	HTTPBaseURL    string  `json:"http_base_url,omitempty"`   // External llama-server / whisper-server URL (for engine="http-asr")
+	HTTPProtocol   string  `json:"http_protocol,omitempty"`   // "auto" | "llama-chat" | "openai" | "whisper"
+	HTTPModel      string  `json:"http_model,omitempty"`      // Optional model name sent to HTTP ASR server
+	HTTPAPIKey     string  `json:"http_api_key,omitempty"`    // Optional Bearer token for HTTP ASR server
+	HTTPTimeoutSec float64 `json:"http_timeout_sec,omitempty"` // HTTP ASR request timeout in seconds (default 15.0)
 }
 
 func DefaultModelDirForEngine(engine string) string {
-	return "~/" + LookupEngine(engine).DefaultDirRel
+	rel := LookupEngine(engine).DefaultDirRel
+	if rel == "" {
+		return ""
+	}
+	return "~/" + rel
+}
+
+func DefaultQwen3ASRGGUFDir() string {
+	return ExpandHome("~/" + DefaultQwen3ASRGGUFRel)
 }
 
 func (a AsrConfig) ResolvedModelDir() string {
 	return ExpandHome(a.ModelDir)
 }
 
+func (a AsrConfig) ResolvedHotwordsFile() string {
+	if strings.TrimSpace(a.HotwordsFile) == "" {
+		return ExpandHome("~/" + DefaultHotwordsRel)
+	}
+	return ExpandHome(a.HotwordsFile)
+}
+
 type PolishConfig struct {
-	Enabled             bool     `json:"enabled"`
-	StripTrailingPeriod bool     `json:"strip_trailing_period"`
-	BaseURL             string   `json:"base_url"`
-	APIKey              string   `json:"api_key"`
-	Model               string   `json:"model"`
-	TimeoutSec          float64  `json:"timeout_sec"`
-	MinCharsForLLM      int      `json:"min_chars_for_llm"`
-	Temperature         float64  `json:"temperature"`
-	Domains             []string `json:"domains,omitempty"`
-	Glossary            string   `json:"glossary,omitempty"`
-	Replacements        string   `json:"replacements,omitempty"`
-	SystemPrompt        string   `json:"system_prompt,omitempty"`
+	Enabled             bool    `json:"enabled"`
+	StripTrailingPeriod bool    `json:"strip_trailing_period"`
+	BaseURL             string  `json:"base_url"`
+	APIKey              string  `json:"api_key"`
+	Model               string  `json:"model"`
+	TimeoutSec          float64 `json:"timeout_sec"`
+	MinCharsForLLM      int     `json:"min_chars_for_llm"`
+	Temperature         float64 `json:"temperature"`
+	SystemPrompt        string  `json:"system_prompt,omitempty"`
 }
 
 type InjectorConfig struct {
@@ -179,25 +201,27 @@ func DefaultConfig() AppConfig {
 			PreRollMs:      0,
 		},
 		Asr: AsrConfig{
-			Engine:        "sensevoice",
-			ModelDir:      "~/" + DefaultSenseVoiceModelRel,
-			NumThreads:    0,
-			Language:      "auto",
-			UseITN:        true,
-			UseInt8:       true,
-			IdleUnloadSec: 600,
+			Engine:         "sensevoice",
+			ModelDir:       "~/" + DefaultSenseVoiceModelRel,
+			NumThreads:     0,
+			Language:       "auto",
+			UseITN:         true,
+			UseInt8:        true,
+			IdleUnloadSec:  600,
+			HotwordsFile:   "~/" + DefaultHotwordsRel,
+			HTTPBaseURL:    "http://127.0.0.1:8178",
+			HTTPProtocol:   "auto",
+			HTTPTimeoutSec: 15.0,
 		},
 		Polish: PolishConfig{
-			Enabled:             true,
-			StripTrailingPeriod: true,
+			Enabled:             false,
+			StripTrailingPeriod: false,
 			BaseURL:             "http://127.0.0.1:1234/v1",
 			APIKey:              "lm-studio",
 			Model:               "",
 			TimeoutSec:          3.0,
 			MinCharsForLLM:      4,
 			Temperature:         0.1,
-			Domains:             []string{"it", "office"},
-			Replacements:        "够语言=Go语言, 购语言=Go语言, 技术战=技术栈",
 		},
 		Injector: InjectorConfig{
 			PasteShortcut:    "ctrl+v",
@@ -251,6 +275,19 @@ func ClampPreRollMs(ms int) int {
 	return ms
 }
 
+func NormalizeHTTPProtocol(proto string) string {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "llama-chat", "llama", "chat":
+		return "llama-chat"
+	case "openai", "transcriptions":
+		return "openai"
+	case "whisper", "whisper-server":
+		return "whisper"
+	default:
+		return "auto"
+	}
+}
+
 func Load(path string) (AppConfig, error) {
 	cfg := DefaultConfig()
 	target := ResolveConfigPath(path)
@@ -272,8 +309,18 @@ func Load(path string) (AppConfig, error) {
 	if cfg.Asr.Engine == "" {
 		cfg.Asr.Engine = InferEngineFromModelDir(cfg.Asr.ModelDir)
 	}
-	if cfg.Asr.ModelDir == "" {
+	if cfg.Asr.ModelDir == "" && !LookupEngine(cfg.Asr.Engine).IsRemote {
 		cfg.Asr.ModelDir = DefaultModelDirForEngine(cfg.Asr.Engine)
+	}
+	if cfg.Asr.HotwordsFile == "" {
+		cfg.Asr.HotwordsFile = "~/" + DefaultHotwordsRel
+	}
+	if strings.TrimSpace(cfg.Asr.HTTPBaseURL) == "" {
+		cfg.Asr.HTTPBaseURL = "http://127.0.0.1:8178"
+	}
+	cfg.Asr.HTTPProtocol = NormalizeHTTPProtocol(cfg.Asr.HTTPProtocol)
+	if cfg.Asr.HTTPTimeoutSec <= 0 {
+		cfg.Asr.HTTPTimeoutSec = 15.0
 	}
 	if cfg.Asr.NumThreads < 0 {
 		cfg.Asr.NumThreads = 0

@@ -97,4 +97,42 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 			t.Fatalf("NumThreads = %d, want 0", cfg.Asr.NumThreads)
 		}
 	})
+
+	t.Run("simplified-defaults-and-http-asr", func(t *testing.T) {
+		pKeep := filepath.Join(dir, "keep.json")
+		if err := os.WriteFile(pKeep, []byte(`{"polish":{"strip_trailing_period":false}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfgKeep, err := Load(pKeep)
+		if err != nil {
+			t.Fatalf("Load keep failed: %v", err)
+		}
+		if cfgKeep.Polish.StripTrailingPeriod || cfgKeep.Polish.Enabled {
+			t.Fatalf("expected strip=false enabled=false, got strip=%v enabled=%v", cfgKeep.Polish.StripTrailingPeriod, cfgKeep.Polish.Enabled)
+		}
+
+		pStrip := filepath.Join(dir, "strip.json")
+		if err := os.WriteFile(pStrip, []byte(`{"polish":{"strip_trailing_period":true}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfgStrip, err := Load(pStrip)
+		if err != nil {
+			t.Fatalf("Load strip failed: %v", err)
+		}
+		if !cfgStrip.Polish.StripTrailingPeriod {
+			t.Fatalf("expected strip=true")
+		}
+
+		pHTTP := filepath.Join(dir, "http_asr.json")
+		if err := os.WriteFile(pHTTP, []byte(`{"asr":{"engine":"http-asr"}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfgHTTP, err := Load(pHTTP)
+		if err != nil {
+			t.Fatalf("Load http-asr failed: %v", err)
+		}
+		if cfgHTTP.Asr.HTTPBaseURL != "http://127.0.0.1:8178" || cfgHTTP.Asr.HTTPProtocol != "auto" || cfgHTTP.Asr.HTTPTimeoutSec != 15.0 {
+			t.Fatalf("unexpected http-asr defaults: %+v", cfgHTTP.Asr)
+		}
+	})
 }

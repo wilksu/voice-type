@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"voice-type/internal/config"
+	"voice-type/internal/hotwords"
 	"voice-type/internal/polish"
 )
 
@@ -32,31 +33,23 @@ var (
 )
 
 type savePayload struct {
-	HotkeyKey           string   `json:"hotkey_key"`
-	HotkeyMode          string   `json:"hotkey_mode"`
-	PreRollMs           int      `json:"pre_roll_ms"`
-	MaxDurationSec      float64  `json:"max_duration_sec"`
-	AsrEngine           string   `json:"asr_engine"`
-	AsrLanguage         string   `json:"asr_language"`
-	IdleUnloadSec       int      `json:"idle_unload_sec"`
-	PasteShortcut       string   `json:"paste_shortcut"`
-	PasteDelayMs        int      `json:"paste_delay_ms"`
-	RestoreClipboard    bool     `json:"restore_clipboard"`
-	RestoreDelayMs      int      `json:"restore_delay_ms"`
-	NotifyMode          string   `json:"notify_mode"`
-	HudBottomPercent    float64  `json:"hud_bottom_percent"`
-	PolishEnabled       bool     `json:"polish_enabled"`
-	StripTrailingPeriod bool     `json:"strip_trailing_period"`
-	BaseURL             string   `json:"base_url"`
-	APIKey              string   `json:"api_key"`
-	Model               string   `json:"model"`
-	MinCharsForLLM      int      `json:"min_chars_for_llm"`
-	Domains             []string `json:"domains"`
-	Glossary            string   `json:"glossary"`
-	Replacements        string   `json:"replacements"`
-	SystemPrompt        string   `json:"system_prompt"`
-	LogLevel            string   `json:"log_level"`
-	LogTranscript       bool     `json:"log_transcript"`
+	HotkeyKey           string  `json:"hotkey_key"`
+	HotkeyMode          string  `json:"hotkey_mode"`
+	PasteShortcut       string  `json:"paste_shortcut"`
+	RestoreClipboard    bool    `json:"restore_clipboard"`
+	NotifyMode          string  `json:"notify_mode"`
+	AsrEngine           string  `json:"asr_engine"`
+	AsrLanguage         string  `json:"asr_language"`
+	IdleUnloadSec       int     `json:"idle_unload_sec"`
+	HTTPBaseURL         string  `json:"http_base_url,omitempty"`
+	HTTPProtocol        string  `json:"http_protocol,omitempty"`
+	HotwordsText        *string `json:"hotwords_text,omitempty"`
+	StripTrailingPeriod bool    `json:"strip_trailing_period"`
+	PolishEnabled       bool    `json:"polish_enabled"`
+	BaseURL             string  `json:"base_url"`
+	APIKey              string  `json:"api_key"`
+	Model               string  `json:"model"`
+	SystemPrompt        string  `json:"system_prompt"`
 }
 
 type serverInstance struct {
@@ -169,13 +162,16 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 			return
 		}
 		cfg, _ := config.Load(cfgPath)
+		hwText, _ := hotwords.ReadRaw(cfg.Asr.ResolvedHotwordsFile())
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
 			config.AppConfig
-			Engines []config.EngineStatus `json:"engines"`
+			Engines      []config.EngineStatus `json:"engines"`
+			HotwordsText string                `json:"hotwords_text"`
 		}{
-			AppConfig: cfg,
-			Engines:   config.EngineStatuses(),
+			AppConfig:    cfg,
+			Engines:      config.EngineStatuses(),
+			HotwordsText: hwText,
 		})
 	})
 
@@ -253,13 +249,11 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 		if p.HotkeyMode != "" {
 			cfg.Hotkey.Mode = p.HotkeyMode
 		}
-		cfg.Hotkey.PreRollMs = config.ClampPreRollMs(p.PreRollMs)
-		if p.MaxDurationSec > 0 {
-			cfg.Hotkey.MaxDurationSec = p.MaxDurationSec
-		}
 		if p.AsrEngine != "" && p.AsrEngine != cfg.Asr.Engine {
 			cfg.Asr.Engine = p.AsrEngine
-			cfg.Asr.ModelDir = config.DefaultModelDirForEngine(p.AsrEngine)
+			if defaultDir := config.DefaultModelDirForEngine(p.AsrEngine); defaultDir != "" {
+				cfg.Asr.ModelDir = defaultDir
+			}
 		}
 		if p.AsrLanguage != "" {
 			cfg.Asr.Language = p.AsrLanguage
@@ -267,46 +261,39 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 		if p.IdleUnloadSec >= 0 {
 			cfg.Asr.IdleUnloadSec = p.IdleUnloadSec
 		}
+		if strings.TrimSpace(p.HTTPBaseURL) != "" {
+			cfg.Asr.HTTPBaseURL = strings.TrimSpace(p.HTTPBaseURL)
+		}
+		if p.HTTPProtocol != "" {
+			cfg.Asr.HTTPProtocol = config.NormalizeHTTPProtocol(p.HTTPProtocol)
+		}
 		if p.PasteShortcut != "" {
 			cfg.Injector.PasteShortcut = p.PasteShortcut
 		}
-		if p.PasteDelayMs >= 0 {
-			cfg.Injector.PasteDelayMs = p.PasteDelayMs
-		}
 		cfg.Injector.RestoreClipboard = p.RestoreClipboard
-		if p.RestoreDelayMs >= 0 {
-			cfg.Injector.RestoreDelayMs = p.RestoreDelayMs
-		}
 		cfg.Notify.Enabled = p.NotifyMode != "off"
 		if p.NotifyMode != "" {
 			cfg.Notify.Mode = p.NotifyMode
 		}
-		if p.HudBottomPercent >= 5 && p.HudBottomPercent <= 35 {
-			cfg.Notify.HudBottomPercent = p.HudBottomPercent
-		}
-		cfg.Polish.Enabled = p.PolishEnabled
 		cfg.Polish.StripTrailingPeriod = p.StripTrailingPeriod
+		cfg.Polish.Enabled = p.PolishEnabled
 		if p.BaseURL != "" {
 			cfg.Polish.BaseURL = p.BaseURL
 		}
 		cfg.Polish.APIKey = p.APIKey
 		cfg.Polish.Model = p.Model
-		if p.MinCharsForLLM > 0 {
-			cfg.Polish.MinCharsForLLM = p.MinCharsForLLM
-		}
-		cfg.Polish.Domains = p.Domains
-		cfg.Polish.Glossary = strings.TrimSpace(p.Glossary)
-		cfg.Polish.Replacements = strings.TrimSpace(p.Replacements)
 		if p.SystemPrompt != "" && p.SystemPrompt != polish.DefaultSystemPrompt {
 			cfg.Polish.SystemPrompt = p.SystemPrompt
 		} else {
 			cfg.Polish.SystemPrompt = ""
 		}
-		if p.LogLevel != "" {
-			cfg.Logging.Level = p.LogLevel
-		}
-		cfg.Logging.LogTranscript = p.LogTranscript
 
+		if p.HotwordsText != nil {
+			if err := hotwords.WriteRaw(cfg.Asr.ResolvedHotwordsFile(), *p.HotwordsText); err != nil {
+				writeJSONErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
 		if err := config.Save(cfgPath, cfg); err != nil {
 			writeJSONErr(w, http.StatusInternalServerError, err.Error())
 			return

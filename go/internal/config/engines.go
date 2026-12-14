@@ -12,6 +12,7 @@ type EngineSpec struct {
 	ID                 string
 	DisplayName        string
 	DefaultDirRel      string
+	IsRemote           bool
 	RequiredFileGroups [][]string // Each group is a list of acceptable filenames (e.g. int8 or fp32)
 }
 
@@ -27,7 +28,7 @@ var engineRegistry = map[string]EngineSpec{
 	},
 	"qwen3-asr": {
 		ID:            "qwen3-asr",
-		DisplayName:   "Qwen3-ASR-0.6B (通义大模型识别)",
+		DisplayName:   "Qwen3-ASR-0.6B (本地 ONNX)",
 		DefaultDirRel: DefaultQwen3ASRModelRel,
 		RequiredFileGroups: [][]string{
 			{"conv_frontend.onnx"},
@@ -35,6 +36,11 @@ var engineRegistry = map[string]EngineSpec{
 			{"decoder.int8.onnx", "decoder.onnx"},
 			{"tokenizer/vocab.json"},
 		},
+	},
+	"http-asr": {
+		ID:          "http-asr",
+		DisplayName: "外部 HTTP 服务 (llama-server / whisper-server GPU)",
+		IsRemote:    true,
 	},
 }
 
@@ -58,11 +64,14 @@ func InferEngineFromModelDir(modelDir string) string {
 
 // ValidateModelDir checks that dir exists and contains all required files for engine.
 func ValidateModelDir(engine, dir string) error {
+	spec := LookupEngine(engine)
+	if spec.IsRemote {
+		return nil
+	}
 	resolved := ExpandHome(dir)
 	if _, err := os.Stat(resolved); err != nil {
-		return fmt.Errorf("ASR model dir not found: %s (run `voice-type download-model -engine %s`)", resolved, LookupEngine(engine).ID)
+		return fmt.Errorf("ASR model dir not found: %s (run `voice-type download-model -engine %s`)", resolved, spec.ID)
 	}
-	spec := LookupEngine(engine)
 	for _, group := range spec.RequiredFileGroups {
 		found := false
 		for _, name := range group {
@@ -78,7 +87,7 @@ func ValidateModelDir(engine, dir string) error {
 	return nil
 }
 
-var enginePriority = []string{"sensevoice", "qwen3-asr"}
+var enginePriority = []string{"sensevoice", "qwen3-asr", "http-asr"}
 
 type EngineStatus struct {
 	ID          string `json:"id"`
@@ -91,7 +100,7 @@ func EngineStatuses() []EngineStatus {
 	out := make([]EngineStatus, 0, len(enginePriority))
 	for _, id := range enginePriority {
 		spec := LookupEngine(id)
-		installed := ValidateModelDir(id, DefaultModelDirForEngine(id)) == nil
+		installed := spec.IsRemote || ValidateModelDir(id, DefaultModelDirForEngine(id)) == nil
 		out = append(out, EngineStatus{
 			ID:          spec.ID,
 			DisplayName: spec.DisplayName,

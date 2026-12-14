@@ -2,6 +2,8 @@ package asr
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"voice-type/internal/config"
@@ -112,5 +114,88 @@ func TestSherpaASRClosePreventsReload(t *testing.T) {
 	}
 	if rec.Unload() {
 		t.Fatalf("expected Unload to return false on closed recognizer")
+	}
+}
+
+func TestMapQwen3Language(t *testing.T) {
+	cases := map[string]string{
+		"":        "",
+		"auto":    "",
+		"zh":      "Chinese",
+		"zh-en":   "Chinese",
+		"Chinese": "Chinese",
+		"en":      "English",
+		"yue":     "Cantonese",
+		"ja":      "Japanese",
+		"ko":      "Korean",
+	}
+	for in, want := range cases {
+		if got := MapQwen3Language(in); got != want {
+			t.Fatalf("MapQwen3Language(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestResolveModelConfigFeatureDim(t *testing.T) {
+	qwenDir := t.TempDir()
+	for _, f := range []string{"conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx"} {
+		if err := os.WriteFile(filepath.Join(qwenDir, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(qwenDir, "tokenizer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/tokenizer_config.json"} {
+		if err := os.WriteFile(filepath.Join(qwenDir, f), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	qwenRec := NewSherpaASR(config.AsrConfig{
+		Engine:   "qwen3-asr",
+		ModelDir: qwenDir,
+		UseInt8:  true,
+	})
+	qwenCfg, err := qwenRec.resolveModelConfig()
+	if err != nil {
+		t.Fatalf("resolveModelConfig(qwen3-asr) failed: %v", err)
+	}
+	if qwenCfg.FeatConfig.FeatureDim != 128 {
+		t.Fatalf("qwen3-asr FeatureDim = %d, want 128", qwenCfg.FeatConfig.FeatureDim)
+	}
+
+	svDir := t.TempDir()
+	for _, f := range []string{"model.int8.onnx", "tokens.txt"} {
+		if err := os.WriteFile(filepath.Join(svDir, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svRec := NewSherpaASR(config.AsrConfig{
+		Engine:   "sensevoice",
+		ModelDir: svDir,
+		UseInt8:  true,
+	})
+	svCfg, err := svRec.resolveModelConfig()
+	if err != nil {
+		t.Fatalf("resolveModelConfig(sensevoice) failed: %v", err)
+	}
+	if svCfg.FeatConfig.FeatureDim != 80 {
+		t.Fatalf("sensevoice FeatureDim = %d, want 80", svCfg.FeatConfig.FeatureDim)
+	}
+}
+
+func TestIsHotwordEchoHallucination(t *testing.T) {
+	hw := "PR,Go语言,技术栈,黑盒"
+	if !isHotwordEchoHallucination("Go语言 技术栈。", hw) {
+		t.Fatalf("expected consecutive hotword echo to be detected")
+	}
+	if !isHotwordEchoHallucination("PR Go语言 技术栈 黑盒。", hw) {
+		t.Fatalf("expected full hotword list echo to be detected")
+	}
+	if isHotwordEchoHallucination("Go语言。", hw) {
+		t.Fatalf("single spoken hotword must NOT be treated as hallucination")
+	}
+	if isHotwordEchoHallucination("我们的Go语言技术栈很稳定。", hw) {
+		t.Fatalf("normal sentence containing hotwords must NOT be treated as hallucination")
 	}
 }

@@ -12,6 +12,7 @@ import (
 )
 
 func TestSessionTokenAndOriginEnforcementAndClose(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	inst, err := startServer(cfgPath, nil, 5*time.Second, nil)
 	if err != nil {
@@ -67,23 +68,21 @@ func TestSessionTokenAndOriginEnforcementAndClose(t *testing.T) {
 	}
 
 	// 5. Save config works with valid token
+	hwText := "PR\n合入\n黑盒\n"
 	saveBody, _ := json.Marshal(savePayload{
 		HotkeyKey:           "KEY_F13",
 		HotkeyMode:          "push_to_talk",
-		PreRollMs:           200,
-		MaxDurationSec:      60,
-		AsrEngine:           "sensevoice",
+		PasteShortcut:       "ctrl+v",
+		RestoreClipboard:    true,
+		NotifyMode:          "hud",
+		AsrEngine:           "http-asr",
 		AsrLanguage:         "zh",
 		IdleUnloadSec:       300,
-		PasteShortcut:       "ctrl+v",
-		PasteDelayMs:        40,
-		RestoreClipboard:    true,
-		RestoreDelayMs:      350,
-		NotifyMode:          "hud",
-		HudBottomPercent:    12,
-		PolishEnabled:       true,
-		StripTrailingPeriod: true,
-		MinCharsForLLM:      4,
+		HTTPBaseURL:         "http://127.0.0.1:8178",
+		HTTPProtocol:        "llama-chat",
+		HotwordsText:        &hwText,
+		StripTrailingPeriod: false,
+		PolishEnabled:       false,
 	})
 	reqSave, _ := http.NewRequest(http.MethodPost, inst.url+"/api/save", bytes.NewReader(saveBody))
 	reqSave.Header.Set("X-Session-Token", inst.token)
