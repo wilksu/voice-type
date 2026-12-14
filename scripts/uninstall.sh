@@ -37,6 +37,7 @@ OPT_ROOT="$HOME/.local/opt"
 OPT_DIR="$OPT_ROOT/voice-type"
 BIN_LINK="$HOME/.local/bin/voice-type"
 UNIT_PATH="$HOME/.config/systemd/user/voice-type.service"
+ASR_UNIT_PATH="$HOME/.config/systemd/user/voice-type-asr-server.service"
 CONFIG_DIR="$HOME/.config/voice-type"
 SHARE_DIR="$HOME/.local/share/voice-type"
 UI_DIR="$SHARE_DIR/ui"
@@ -44,18 +45,26 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/voice-type"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 YDOTOOL_SOCK="$RUNTIME_DIR/.ydotool_socket"
 
-echo "==> Stopping and removing systemd user service..."
+echo "==> Stopping and removing systemd user services..."
 if [[ -x "$OPT_DIR/voice-type" ]] && command -v systemctl >/dev/null 2>&1; then
 	"$OPT_DIR/voice-type" service uninstall >/dev/null 2>&1 || true
+	"$OPT_DIR/voice-type" asr-server uninstall >/dev/null 2>&1 || true
 fi
 if command -v systemctl >/dev/null 2>&1; then
 	systemctl --user disable --now voice-type.service >/dev/null 2>&1 || true
+	systemctl --user disable --now voice-type-asr-server.service >/dev/null 2>&1 || true
 fi
-rm -f "$UNIT_PATH"
+rm -f "$UNIT_PATH" "$ASR_UNIT_PATH"
 if command -v systemctl >/dev/null 2>&1; then
 	systemctl --user daemon-reload >/dev/null 2>&1 || true
 	systemctl --user reset-failed voice-type.service >/dev/null 2>&1 || true
+	systemctl --user reset-failed voice-type-asr-server.service >/dev/null 2>&1 || true
 fi
+for rt in podman docker; do
+	if command -v "$rt" >/dev/null 2>&1; then
+		"$rt" rm -f voice-type-asr-server voice-type-qwen3-asr >/dev/null 2>&1 || true
+	fi
+done
 
 if [[ -S "$YDOTOOL_SOCK" ]]; then
 	if ! command -v pgrep >/dev/null 2>&1 || ! pgrep -u "$(id -u)" -x ydotoold >/dev/null 2>&1; then

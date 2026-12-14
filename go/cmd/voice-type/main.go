@@ -14,8 +14,10 @@ import (
 
 	"voice-type/internal/app"
 	"voice-type/internal/asr"
+	"voice-type/internal/asrserver"
 	"voice-type/internal/config"
 	"voice-type/internal/hotkey"
+	"voice-type/internal/hotwords"
 	"voice-type/internal/injector"
 	"voice-type/internal/logger"
 	"voice-type/internal/modeldl"
@@ -49,6 +51,10 @@ func main() {
 		os.Exit(cmdDownloadModel(args[1:]))
 	case "service":
 		os.Exit(cmdService(args[1:]))
+	case "asr-server":
+		os.Exit(cmdASRServer(*cfgPath, args[1:]))
+	case "hotword", "learn":
+		os.Exit(cmdHotword(*cfgPath, args[1:]))
 	case "test-polish":
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "Usage: voice-type test-polish <text>")
@@ -72,6 +78,8 @@ func printUsage() {
 	fmt.Println("  init-config      Write default config JSON")
 	fmt.Println("  download-model   Download ASR model (-engine sensevoice|qwen3-asr)")
 	fmt.Println("  service <action> Manage systemd user service (install|uninstall|start|stop|restart|status|logs)")
+	fmt.Println("  asr-server <act> Manage optional GPU GGUF llama-server container (check|start|stop|restart|status|logs|install|uninstall)")
+	fmt.Println("  hotword <action> Manage dynamic hotwords (list|add <words...>|remove <word>; alias: learn)")
 	fmt.Println("  test-polish      Test LLM polishing and punctuation rules")
 	fmt.Println("  test-asr         Test configured ASR engine on a 16kHz mono s16 WAV file")
 }
@@ -152,6 +160,78 @@ func cmdService(args []string) int {
 	return 0
 }
 
+func cmdASRServer(cfgPath string, args []string) int {
+	usage := "Usage: voice-type asr-server <check|start|stop|restart|status|logs|install|uninstall> [-runtime podman|docker] [-image IMG] [-model-dir DIR] [-model-file FILE] [-mmproj-file FILE] [-port PORT]"
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, usage)
+		return 1
+	}
+
+	action := ""
+	flagArgs := args
+	if !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		flagArgs = args[1:]
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		cfg = config.DefaultConfig()
+	}
+	opts := asrserver.DefaultOptions(cfg.Asr.HTTPBaseURL)
+
+	fs := flag.NewFlagSet("asr-server", flag.ExitOnError)
+	runtimeFlag := fs.String("runtime", opts.Runtime, "Container runtime (podman|docker)")
+	imageFlag := fs.String("image", opts.Image, "llama.cpp server container image")
+	modelDirFlag := fs.String("model-dir", opts.ModelDir, "Directory containing Qwen3-ASR GGUF files")
+	modelFileFlag := fs.String("model-file", opts.ModelFile, "GGUF main model filename")
+	mmprojFileFlag := fs.String("mmproj-file", opts.MMProjFile, "GGUF mmproj filename")
+	portFlag := fs.Int("port", opts.Port, "Loopback HTTP port")
+	_ = fs.Parse(flagArgs)
+
+	if action == "" {
+		if fs.NArg() == 0 {
+			fmt.Fprintln(os.Stderr, usage)
+			return 1
+		}
+		action = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	}
+
+	opts.Runtime = strings.TrimSpace(*runtimeFlag)
+	opts.Image = strings.TrimSpace(*imageFlag)
+	opts.ModelDir = config.ExpandHome(strings.TrimSpace(*modelDirFlag))
+	opts.ModelFile = strings.TrimSpace(*modelFileFlag)
+	opts.MMProjFile = strings.TrimSpace(*mmprojFileFlag)
+	opts.Port = *portFlag
+
+	switch action {
+	case "check":
+		err = asrserver.Check(opts)
+	case "start", "up":
+		err = asrserver.Start(opts)
+	case "stop", "down":
+		err = asrserver.Stop(opts)
+	case "restart":
+		err = asrserver.Restart(opts)
+	case "status":
+		err = asrserver.Status(opts)
+	case "logs":
+		err = asrserver.Logs(opts)
+	case "install":
+		err = asrserver.Install(opts)
+	case "uninstall":
+		err = asrserver.Uninstall(opts)
+	default:
+		fmt.Fprintln(os.Stderr, usage)
+		return 1
+	}
+	if err != nil {
+		log.Printf("asr-server %s failed: %v", action, err)
+		return 1
+	}
+	return 0
+}
+
 func cmdDoctor(cfgPath string) int {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -195,12 +275,21 @@ func cmdDoctor(cfgPath string) int {
 		}
 	}
 
-	modelDir := cfg.Asr.ResolvedModelDir()
-	if err := config.ValidateModelDir(cfg.Asr.Engine, modelDir); err == nil {
-		fmt.Printf("  ASR (%-10s)  : OK (%s)\n", cfg.Asr.Engine, modelDir)
+	if strings.EqualFold(strings.TrimSpace(cfg.Asr.Engine), "http-asr") {
+		if err := asr.NewHTTPASR(cfg.Asr).HealthCheck(); err == nil {
+			fmt.Printf("  ASR (%-10s)  : OK (%s, proto=%s)\n", cfg.Asr.Engine, cfg.Asr.HTTPBaseURL, cfg.Asr.HTTPProtocol)
+		} else {
+			fmt.Printf("  ASR (%-10s)  : NOT REACHABLE (%s: %v)\n", cfg.Asr.Engine, cfg.Asr.HTTPBaseURL, err)
+			ok = false
+		}
 	} else {
-		fmt.Printf("  ASR (%-10s)  : MISSING (%v)\n", cfg.Asr.Engine, err)
-		ok = false
+		modelDir := cfg.Asr.ResolvedModelDir()
+		if err := config.ValidateModelDir(cfg.Asr.Engine, modelDir); err == nil {
+			fmt.Printf("  ASR (%-10s)  : OK (%s)\n", cfg.Asr.Engine, modelDir)
+		} else {
+			fmt.Printf("  ASR (%-10s)  : MISSING (%v)\n", cfg.Asr.Engine, err)
+			ok = false
+		}
 	}
 
 	if cfg.Polish.Enabled {
@@ -333,6 +422,10 @@ func cmdTestASR(cfgPath string, args []string) int {
 	}
 
 	rec := asr.NewRecognizer(cfg.Asr)
+	hwStore := hotwords.NewStore(cfg.Asr.ResolvedHotwordsFile())
+	rec.SetHotwordsProvider(func() string {
+		return hwStore.CSV(hotwords.DefaultMaxHotwords)
+	})
 	defer rec.Close()
 	text, err := rec.Transcribe(samples, rate)
 	if err != nil {
@@ -341,4 +434,73 @@ func cmdTestASR(cfgPath string, args []string) int {
 	}
 	fmt.Printf("ASR (%s, %.2fs): %s\n", cfg.Asr.Language, float64(len(samples))/float64(rate), text)
 	return 0
+}
+
+func cmdHotword(cfgPath string, args []string) int {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		log.Printf("Config error: %v", err)
+		return 1
+	}
+	hwPath := cfg.Asr.ResolvedHotwordsFile()
+	if len(args) == 0 || args[0] == "list" {
+		store := hotwords.NewStore(hwPath)
+		words := store.Words(hotwords.DefaultMaxHotwords)
+		fmt.Printf("Hotwords file: %s\n", hwPath)
+		fmt.Printf("Active hotwords (%d/%d): %s\n", len(words), store.Count(), strings.Join(words, ", "))
+		raw, err := hotwords.ReadRaw(hwPath)
+		if err == nil && strings.TrimSpace(raw) != "" {
+			fmt.Println("--- hotwords.txt ---")
+			fmt.Print(raw)
+		}
+		return 0
+	}
+
+	switch args[0] {
+	case "add":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: voice-type hotword add <word1> [word2...]")
+			return 1
+		}
+		added, err := hotwords.AddWords(hwPath, args[1:]...)
+		if err != nil {
+			log.Printf("Failed to update %s: %v", hwPath, err)
+			return 1
+		}
+		if len(added) == 0 {
+			fmt.Printf("No new hotwords added (already present in %s)\n", hwPath)
+			return 0
+		}
+		fmt.Printf("Added %d hotword(s) to %s (effective immediately): %s\n", len(added), hwPath, strings.Join(added, ", "))
+		return 0
+	case "remove", "rm", "del":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "Usage: voice-type hotword remove <word>")
+			return 1
+		}
+		removed, err := hotwords.RemoveWord(hwPath, args[1])
+		if err != nil {
+			log.Printf("Failed to update %s: %v", hwPath, err)
+			return 1
+		}
+		if !removed {
+			fmt.Printf("Hotword %q not found in %s\n", args[1], hwPath)
+			return 0
+		}
+		fmt.Printf("Removed %q from %s (effective immediately)\n", args[1], hwPath)
+		return 0
+	default:
+		// Support shorthand: `voice-type learn 黑盒 合入`
+		added, err := hotwords.AddWords(hwPath, args...)
+		if err != nil {
+			log.Printf("Failed to update %s: %v", hwPath, err)
+			return 1
+		}
+		if len(added) == 0 {
+			fmt.Printf("No new hotwords added (already present in %s)\n", hwPath)
+			return 0
+		}
+		fmt.Printf("Added %d hotword(s) to %s (effective immediately): %s\n", len(added), hwPath, strings.Join(added, ", "))
+		return 0
+	}
 }

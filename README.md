@@ -1,12 +1,15 @@
 # voice-type
 
-本地中英双语（含中英混输）Linux Wayland 后台语音输入服务，专为 **KDE Plasma / Bazzite** 等 Wayland 桌面打造，支持 `SenseVoice-Small` 极速识别与 `Qwen3-ASR-0.6B` 大模型高精度识别，并内置可选的大模型纠错与低干扰剪贴板上屏。
+本地中英双语（含中英混输）Linux Wayland 后台语音输入服务，专为 **KDE Plasma / Bazzite** 等 Wayland 桌面打造，支持 `SenseVoice-Small` CPU 极速识别、`Qwen3-ASR-0.6B` 本地 ONNX 识别，以及基于 `http-asr`（如独立容器化 `llama-server` Vulkan GPU + `Qwen3-ASR-1.7B` GGUF）的高精度加速识别，并内置低干扰剪贴板上屏与热词支持。
 
 ## 目录结构
 
 ```text
 voice-type/
 ├── go/                  # Go 主程序源码（含按需 Web 设置页与 LayerShell HUD）
+├── deploy/
+│   └── asr-server/
+│       └── compose.yaml # 可选 GPU GGUF 识别服务 Compose 模板
 ├── scripts/
 │   ├── package.sh       # 一键测试并打绿色发布包
 │   ├── install.sh       # 一键安装 / 平滑升级脚本
@@ -97,6 +100,64 @@ voice-type download-model
 voice-type service install
 ```
 
+## 可选：GPU 加速 Qwen3-ASR-1.7B GGUF 服务（`asr-server`）
+
+除内置 CPU 本地模型外，`voice-type` 支持通过 `http-asr` 对接独立运行的 `llama-server`（Vulkan GPU）容器来运行 `Qwen3-ASR-1.7B` GGUF，通常可将识别延迟压低至 100–250ms 级别，并与系统级核心语音输入服务解耦。
+
+### 1. 依赖清单
+
+- **容器运行时**：`podman`（Fedora / Bazzite 推荐）或 `docker`
+- **GPU 设备**：宿主机可用的 Vulkan 设备 `/dev/dri`
+- **模型文件**（放入专用目录 `~/.local/share/voice-type/models/qwen3-asr-1.7b-gguf/`）：
+  - `Qwen3-ASR-1.7B-Q8_0.gguf`
+  - `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`
+
+### 2. 使用内置命令托管生命周期（推荐）
+
+无需额外安装 `compose` 插件，可直接通过 `voice-type asr-server` 管理容器与 `systemd --user` 开机自启（`voice-type-asr-server.service`）：
+
+```bash
+# 1. 检查 podman/docker、/dev/dri 与模型文件是否就绪
+voice-type asr-server check
+
+# 2. 注册并启动独立的 systemd --user 服务（仅绑定 127.0.0.1:8178）
+voice-type asr-server install
+
+# 常用管理（或不使用 systemd 时直接 start/stop 后台容器）
+voice-type asr-server status
+voice-type asr-server logs
+voice-type asr-server restart
+voice-type asr-server stop
+voice-type asr-server uninstall   # 卸载自启服务与容器（保留模型文件）
+```
+
+> 如处于国内网络环境，可通过 `-image ghcr.nju.edu.cn/ggml-org/llama.cpp:server-vulkan` 或环境变量 `VOICE_TYPE_ASR_IMAGE` 切换镜像。
+
+### 3. 或使用 Compose 模板
+
+仓库提供了开箱即用的生产级模板 [`deploy/asr-server/compose.yaml`](deploy/asr-server/compose.yaml)（支持 `-np 1` 单并发节省显存、`--no-webui`、健康检查、日志轮转与只读挂载，镜像国内加速地址已在文件中注释注明）：
+
+```bash
+podman compose -f deploy/asr-server/compose.yaml up -d
+# 或 Docker：
+docker compose -f deploy/asr-server/compose.yaml up -d
+```
+
+### 4. 配置 `voice-type` 接入
+
+在 `~/.config/voice-type/config.json`（或设置页）中将 `asr` 切换为 `http-asr`：
+
+```json
+"asr": {
+  "engine": "http-asr",
+  "http_base_url": "http://127.0.0.1:8178",
+  "http_protocol": "auto",
+  "language": "auto"
+}
+```
+
+然后执行 `voice-type doctor` 检查 `ASR (http-asr) : OK` 并重启 `voice-type service restart`。
+
 ## 卸载
 
 使用卸载脚本可干净移除 `systemd` 服务、残留 `.ydotool_socket`、`~/.local/opt/voice-type`、`~/.local/bin/voice-type`、提取的 HUD 脚本与运行日志：
@@ -118,12 +179,14 @@ bash scripts/uninstall.sh --purge
 ## 日常管理命令
 
 ```bash
-~/.local/opt/voice-type/voice-type settings          # 按需打开 Web 设置页（5 分钟无操作自动关闭）
-~/.local/opt/voice-type/voice-type service status    # 查看运行状态
-~/.local/opt/voice-type/voice-type service logs      # 查看实时日志 (journald)
-~/.local/opt/voice-type/voice-type service restart   # 重启服务
-~/.local/opt/voice-type/voice-type service stop      # 停止服务
-~/.local/opt/voice-type/voice-type service uninstall # 卸载自启服务
+~/.local/opt/voice-type/voice-type settings             # 按需打开 Web 设置页（5 分钟无操作自动关闭）
+~/.local/opt/voice-type/voice-type doctor               # 检查系统依赖、输入设备与识别服务连通性
+~/.local/opt/voice-type/voice-type hotword list         # 查看热词列表（也支持 add / remove / learn）
+~/.local/opt/voice-type/voice-type service status       # 查看核心语音输入服务运行状态
+~/.local/opt/voice-type/voice-type service logs         # 查看核心服务实时日志 (journald)
+~/.local/opt/voice-type/voice-type service restart      # 重启核心服务
+~/.local/opt/voice-type/voice-type service stop         # 停止核心服务
+~/.local/opt/voice-type/voice-type asr-server status    # 查看可选 GPU GGUF 识别服务状态
 ```
 
 ## 源码重新打包

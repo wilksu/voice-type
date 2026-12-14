@@ -20,6 +20,9 @@ cp "$SHERPA_LIB_DIR"/libsherpa-onnx-c-api.so "$DIST_DIR/lib/"
 cp "$SHERPA_LIB_DIR"/libonnxruntime.so "$DIST_DIR/lib/"
 chmod 0644 "$DIST_DIR/lib/"*.so
 
+mkdir -p "$DIST_DIR/deploy/asr-server"
+cp "$ROOT_DIR/deploy/asr-server/compose.yaml" "$DIST_DIR/deploy/asr-server/compose.yaml"
+
 echo "==> Creating release tarball..."
 cd "$ROOT_DIR/dist"
 tar -czf voice-type-linux-amd64.tar.gz voice-type
