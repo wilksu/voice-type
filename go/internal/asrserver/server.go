@@ -198,6 +198,10 @@ func BuildRunArgs(runtimeName string, opts Options, detached bool) []string {
 		"--name", ContainerName,
 		"--network", "host",
 		"--device", "/dev/dri:/dev/dri",
+		// Cap container RAM (0 swap) and glibc arenas so high-core hosts don't accumulate 64 MiB arenas.
+		"--memory", "3g",
+		"--memory-swap", "3g",
+		"-e", "MALLOC_ARENA_MAX=2",
 	)
 	if runtimeName == "podman" || hasSELinux() {
 		args = append(args, "--security-opt", "label=disable")
@@ -213,6 +217,11 @@ func BuildRunArgs(runtimeName string, opts Options, detached bool) []string {
 		"-c", "4096",
 		"-np", "1",
 		"-fa", "auto",
+		// Disable llama-server's default 8 GiB RAM prompt cache (every audio clip is unique) and cap HTTP threads.
+		"--cache-ram", "0",
+		"--no-cache-prompt",
+		"--no-cache-idle-slots",
+		"--threads-http", "2",
 		"--no-webui",
 		"-to", "60",
 	)

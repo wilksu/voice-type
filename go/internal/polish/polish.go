@@ -3,6 +3,7 @@ package polish
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -197,6 +198,7 @@ func (p *DoubaoPolisher) ResolveModel() string {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024))
 		logger.Warnf("LLM /models returned HTTP %d", resp.StatusCode)
 		p.recordFailureCooldown()
 		return ""
@@ -207,7 +209,7 @@ func (p *DoubaoPolisher) ResolveModel() string {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&parsed); err != nil {
 		logger.Warnf("LLM /models JSON decode failed: %v", err)
 		p.recordFailureCooldown()
 		return ""
@@ -302,6 +304,7 @@ func (p *DoubaoPolisher) PolishDetailed(text string) (string, string) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024))
 		logger.Warnf("LLM polish HTTP %d; falling back to raw ASR.", resp.StatusCode)
 		if resp.StatusCode >= 500 {
 			p.recordFailureCooldown()
@@ -317,7 +320,7 @@ func (p *DoubaoPolisher) PolishDetailed(text string) (string, string) {
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil || len(parsed.Choices) == 0 {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&parsed); err != nil || len(parsed.Choices) == 0 {
 		logger.Warnf("LLM polish invalid response (%v, choices=%d); falling back to raw ASR.", err, len(parsed.Choices))
 		return p.finalizeOutput(raw, "decode_err")
 	}

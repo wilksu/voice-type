@@ -123,6 +123,7 @@ func (h *HTTPASR) HealthCheck() error {
 			lastErr = err
 			continue
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024))
 		_ = resp.Body.Close()
 		if resp.StatusCode < 500 && resp.StatusCode != http.StatusNotFound {
 			return nil
@@ -212,9 +213,10 @@ func (h *HTTPASR) sendLlamaChat(endpoint string, wavBytes []byte, hotwordsCSV st
 	})
 
 	payload := map[string]any{
-		"temperature": 0.0,
-		"max_tokens":  1024,
-		"messages":    messages,
+		"temperature":  0.0,
+		"max_tokens":   1024,
+		"cache_prompt": false, // Every audio clip is unique; caching prompts only bloats llama-server RAM.
+		"messages":     messages,
 	}
 	if m := strings.TrimSpace(h.cfg.HTTPModel); m != "" {
 		payload["model"] = m

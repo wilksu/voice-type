@@ -15,6 +15,9 @@
 #   - Usage with Compose:
 #       podman compose -f deploy/asr-server/compose.yaml up -d
 #       docker compose -f deploy/asr-server/compose.yaml up -d
+#   - Memory bounds: `--cache-ram 0 --no-cache-prompt --no-cache-idle-slots`, `--threads-http 2`,
+#     `MALLOC_ARENA_MAX=2`, and `mem_limit`/`memswap_limit: 3g` prevent llama-server's default
+#     8 GiB RAM prompt cache and glibc arena growth on unique per-utterance audio inputs.
 
 services:
   qwen3-asr-server:
@@ -26,6 +29,10 @@ services:
     network_mode: host
     devices:
       - /dev/dri:/dev/dri
+    mem_limit: 3g
+    memswap_limit: 3g
+    environment:
+      - MALLOC_ARENA_MAX=2
     security_opt:
       - label=disable
     volumes:
@@ -47,6 +54,12 @@ services:
       - "1"
       - -fa
       - auto
+      - --cache-ram
+      - "0"
+      - --no-cache-prompt
+      - --no-cache-idle-slots
+      - --threads-http
+      - "2"
       - --no-webui
       - -to
       - "60"

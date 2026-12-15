@@ -111,7 +111,7 @@ voice-type service install
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | **`sensevoice`**（默认） | 本地 ONNX（进程内 CPU） | `SenseVoice-Small` INT8 | 约 **229 MB** 磁盘 / 轻内存 | 不支持 | 零容器依赖、低配机 / 无独显日常使用 |
 | **`qwen3-asr`** | 本地 ONNX（进程内 CPU） | `Qwen3-ASR-0.6B` INT8 | 约 **942 MB** 磁盘 / ~2.4–2.6 GiB 内存 | 支持 | 无独显但追求更强中英混输与标点精度 |
-| **`http-asr`** (`llama-chat`) | 外部 `llama-server`（Vulkan GPU） | `Qwen3-ASR-1.7B-Q8_0.gguf` + `mmproj` | 约 **2.4 GiB** 磁盘 / 显存运行（容器仅 ~110–150 MB 内存） | 支持 | **有核显/独显桌面首选**：~100–250ms 低延迟 + 高精度 |
+| **`http-asr`** (`llama-chat`) | 外部 `llama-server`（Vulkan GPU） | `Qwen3-ASR-1.7B-Q8_0.gguf` + `mmproj` | 约 **2.4 GiB** 磁盘 / ~3.2 GiB 显存 + ~0.5 GiB 内存（硬上限 3 GiB / 禁 Swap） | 支持 | **有核显/独显桌面首选**：~100–250ms 低延迟 + 高精度 |
 | **`http-asr`** (`openai`) | 外部 OpenAI `/v1/audio/transcriptions` | 任意云端或局域网模型（默认 `whisper-1`） | 本机零模型 | 支持（`prompt`） | 接入 OpenAI / Groq / 硅基流动 / `faster-whisper-server` / `Speaches` |
 | **`http-asr`** (`whisper`) | 外部 `whisper.cpp` `/inference` | 任意 `ggml` Whisper 模型 | 本机零模型 | 支持（`prompt`） | 已有 `whisper-server` 服务时直接接入 |
 
@@ -153,6 +153,17 @@ voice-type settings                                           # 或在 config.js
 ### 3. `http-asr` — 方式 A：本机 GPU `Qwen3-ASR-1.7B` GGUF（`asr-server` / Compose）
 
 `voice-type` 通过独立解耦的 `llama-server`（Vulkan GPU）容器提供 1.7B 模型推理，主守护进程本身几乎零内存占用且不绑定容器生命周期。
+
+#### 运行资源与内存保护
+
+- **实际资源开销**：
+  - `voice-type` 本体（守护进程 + `hud.py` 浮窗 + `ydotoold`）：合计约 **60–80 MiB** 内存，0 显存，待机几乎 0 CPU。
+  - `voice-type-asr-server`（`Qwen3-ASR-1.7B-Q8_0` Vulkan）：约 **3.2 GiB** 显存 + **450–500 MiB** 内存（需 ≥4 GiB 可用显存）。
+- **默认内置的内存防护**（`voice-type asr-server` 与 `compose.yaml` 均已启用）：
+  - **`--cache-ram 0 --no-cache-prompt --no-cache-idle-slots`**，且 HTTP 请求体显式携带 **`"cache_prompt": false`**：禁用 `llama-server` 默认的 `8192 MiB` 内存 prompt 缓存。语音识别每次音频输入都不同，若不关闭会持续缓存各段音频的 KV 状态直至把宿主机内存与 Swap 吃满。
+  - **`--threads-http 2` + `MALLOC_ARENA_MAX=2`**：限制 HTTP 线程池与 glibc 内存 arena 数量，避免高核数 CPU 上产生大量 64 MiB 级独立堆碎片。
+  - **`--memory 3g --memory-swap 3g`**（Compose 中为 `mem_limit: 3g` / `memswap_limit: 3g`）：容器内存硬上限 `3 GiB` 且禁止使用宿主机 Swap。
+- **自建外部 `llama-server` 提示**：如不使用内置命令/Compose 而是手动启动 `llama-server` 供 `http-asr` 调用，请务必加上 `--cache-ram 0 --no-cache-prompt --no-cache-idle-slots`。
 
 #### 依赖与模型来源（总计约 2.4 GiB，需自行下载）
 
@@ -196,7 +207,7 @@ voice-type asr-server uninstall   # 卸载自启服务与容器（保留 GGUF �
 
 #### 或使用 Compose 模板
 
-仓库提供了开箱即用的生产级模板 [`deploy/asr-server/compose.yaml`](deploy/asr-server/compose.yaml)（`--host 127.0.0.1`、只读挂载、`-np 1` 单并发省显存、`--no-webui`、健康检查、日志轮转，国内镜像注释已写明）：
+仓库提供了开箱即用的生产级模板 [`deploy/asr-server/compose.yaml`](deploy/asr-server/compose.yaml)（`--host 127.0.0.1`、只读挂载、`-np 1` 单并发省显存、`--cache-ram 0 --no-cache-prompt --no-cache-idle-slots`、`--threads-http 2`、`MALLOC_ARENA_MAX=2`、`3g` 内存上限与禁 Swap、`--no-webui`、健康检查、日志轮转，国内镜像注释已写明）：
 
 ```bash
 podman compose -f deploy/asr-server/compose.yaml up -d
