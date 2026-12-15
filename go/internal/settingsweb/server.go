@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -187,6 +188,7 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 			writeJSONErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var reqBody struct {
 			BaseURL string `json:"base_url"`
 			APIKey  string `json:"api_key"`
@@ -217,7 +219,7 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 				ID string `json:"id"`
 			} `json:"data"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&parsed); err != nil {
 			writeJSONErr(w, http.StatusBadGateway, err.Error())
 			return
 		}
@@ -240,6 +242,7 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 			writeJSONErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var reqBody struct {
 			HTTPBaseURL  string `json:"http_base_url"`
 			HTTPProtocol string `json:"http_protocol"`
@@ -272,6 +275,7 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 			writeJSONErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var p savePayload
 		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
 			writeJSONErr(w, http.StatusBadRequest, err.Error())

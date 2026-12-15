@@ -462,6 +462,7 @@ func (a *SherpaASR) Close() {
 	if a.recognizer != nil {
 		sherpa.DeleteOfflineRecognizer(a.recognizer)
 		a.recognizer = nil
+		TrimMemory()
 	}
 }
 
