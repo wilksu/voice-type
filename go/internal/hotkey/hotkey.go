@@ -601,13 +601,14 @@ func (l *EvdevListener) Run() error {
 
 	initialNames := l.scanAndAttach(ignored, true, &wg, rescanCh)
 	if len(initialNames) == 0 {
-		l.mu.Lock()
-		l.asyncDispatch = false
-		l.actionCh = nil
-		l.mu.Unlock()
-		return fmt.Errorf("no readable keyboard devices under /dev/input/event*")
+		dir := l.discoverDir
+		if dir == "" {
+			dir = "/dev/input"
+		}
+		logger.Warnf("No readable keyboard devices under %s yet for %s; waiting for hotplug", dir, l.cfg.Key)
+	} else {
+		logger.Infof("Listening for %s (mode=%s) on %d device(s): %s", l.cfg.Key, l.cfg.Mode, len(initialNames), strings.Join(initialNames, ", "))
 	}
-	logger.Infof("Listening for %s (mode=%s) on %d device(s): %s", l.cfg.Key, l.cfg.Mode, len(initialNames), strings.Join(initialNames, ", "))
 
 	go func() {
 		defer close(dispDone)

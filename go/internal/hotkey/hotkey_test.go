@@ -505,3 +505,63 @@ func TestToggleModeRollsBackWhenStartFails(t *testing.T) {
 		t.Fatalf("expected 1 stop on next toggle, got %d", stops.Load())
 	}
 }
+
+func TestStartupWithZeroDevicesWaitsForHotplug(t *testing.T) {
+	dir := t.TempDir()
+	r1, w1, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	t.Cleanup(func() { _ = w1.Close() })
+
+	var starts, stops atomic.Int32
+	l, err := NewEvdevListener(config.HotkeyConfig{
+		Key:  "KEY_RIGHTALT",
+		Mode: "push_to_talk",
+	}, func() bool { starts.Add(1); return true }, func() { stops.Add(1) })
+	if err != nil {
+		t.Fatalf("NewEvdevListener failed: %v", err)
+	}
+	l.discoverDir = dir
+	l.rescanInterval = 50 * time.Millisecond
+	l.probeDevice = func(path string, target uint16) (*os.File, string, deviceIdentity, bool, error) {
+		id, ok := statDeviceIdentity(path)
+		if !ok {
+			return nil, "", deviceIdentity{}, false, os.ErrNotExist
+		}
+		return r1, "Hotplugged Keyboard", id, true, nil
+	}
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- l.Run()
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case err := <-runErrCh:
+		t.Fatalf("expected Run to wait for hotplug instead of exiting early: %v", err)
+	default:
+	}
+
+	_ = createFakeEventFile(t, filepath.Join(dir, "event1"))
+	waitUntil(t, 2*time.Second, "hotplugged keyboard attached", func() bool {
+		return activeDeviceCount(l) == 1
+	})
+
+	writeTestKeyEvent(t, w1, 100, 1)
+	writeTestKeyEvent(t, w1, 100, 0)
+	waitUntil(t, 2*time.Second, "hotplugged press/release", func() bool {
+		return starts.Load() == 1 && stops.Load() == 1
+	})
+
+	l.Stop()
+	select {
+	case runErr := <-runErrCh:
+		if runErr != nil {
+			t.Fatalf("Run returned error: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Run to stop")
+	}
+}

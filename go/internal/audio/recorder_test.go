@@ -88,6 +88,28 @@ func TestPCM16RMS(t *testing.T) {
 	}
 }
 
+func TestConsumeLevelCapturesIntervalPeak(t *testing.T) {
+	r := NewPipeWireRecorder(16000)
+	if lvl, ok := r.ConsumeLevel(); ok || lvl != 0 {
+		t.Fatalf("expected (0, false) before chunks, got (%v, %v)", lvl, ok)
+	}
+
+	r.pcmChunks.Add(3)
+	r.recordChunkRMS(0.002)
+	r.recordChunkRMS(0.018)
+	r.recordChunkRMS(0.003)
+
+	lvl, ok := r.ConsumeLevel()
+	if !ok || lvl < 0.017 || lvl > 0.019 {
+		t.Fatalf("expected interval peak ~0.018, got (%v, %v)", lvl, ok)
+	}
+	// Next poll with no new chunks falls back to latest chunk (0.003)
+	lvl2, ok2 := r.ConsumeLevel()
+	if !ok2 || lvl2 < 0.0025 || lvl2 > 0.0035 {
+		t.Fatalf("expected fallback to latest ~0.003, got (%v, %v)", lvl2, ok2)
+	}
+}
+
 func TestStopStopsBackgroundSupervisorWhenDisabledMidCapture(t *testing.T) {
 	cases := []struct {
 		name   string

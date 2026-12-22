@@ -121,6 +121,7 @@ type PipeWireRecorder struct {
 	bgStopCh      chan struct{}
 	bgDoneCh      chan struct{}
 	latestRMSBits atomic.Uint32
+	peakRMSBits   atomic.Uint32
 	pcmChunks     atomic.Uint64
 }
 
@@ -420,9 +421,12 @@ func (r *PipeWireRecorder) Start() error {
 			if len(tail) > 1600 {
 				tail = tail[len(tail)-1600:]
 			}
-			r.latestRMSBits.Store(math.Float32bits(pcm16RMS(tail)))
+			rmsBits := math.Float32bits(pcm16RMS(tail))
+			r.latestRMSBits.Store(rmsBits)
+			r.peakRMSBits.Store(rmsBits)
 		} else {
 			r.latestRMSBits.Store(0)
+			r.peakRMSBits.Store(0)
 		}
 		r.mu.Unlock()
 		return nil
@@ -446,6 +450,7 @@ func (r *PipeWireRecorder) Start() error {
 	r.streamReady = false
 	r.pcmChunks.Store(0)
 	r.latestRMSBits.Store(0)
+	r.peakRMSBits.Store(0)
 	r.mu.Unlock()
 
 	go r.readStderr(stderr)
@@ -481,10 +486,36 @@ func pcm16RMS(raw []byte) float32 {
 	return float32(math.Sqrt(sum / float64(usable/BYTES_PER_SAMPLE)))
 }
 
+func (r *PipeWireRecorder) recordChunkRMS(rms float32) {
+	bits := math.Float32bits(rms)
+	r.latestRMSBits.Store(bits)
+	for {
+		oldBits := r.peakRMSBits.Load()
+		if math.Float32frombits(oldBits) >= rms {
+			return
+		}
+		if r.peakRMSBits.CompareAndSwap(oldBits, bits) {
+			return
+		}
+	}
+}
+
 // CurrentLevel returns the latest normalized PCM RMS [0.0, 1.0] and whether any
 // new PCM frames have arrived during the current capture session.
 func (r *PipeWireRecorder) CurrentLevel() (float32, bool) {
 	return math.Float32frombits(r.latestRMSBits.Load()), r.pcmChunks.Load() > 0
+}
+
+// ConsumeLevel returns the peak PCM RMS observed since the previous ConsumeLevel
+// call (falling back to the latest chunk RMS if no new chunk arrived) so HUD
+// polling never misses brief speech peaks between ticks.
+func (r *PipeWireRecorder) ConsumeLevel() (float32, bool) {
+	hasSamples := r.pcmChunks.Load() > 0
+	peak := math.Float32frombits(r.peakRMSBits.Swap(0))
+	if peak == 0 && hasSamples {
+		peak = math.Float32frombits(r.latestRMSBits.Load())
+	}
+	return peak, hasSamples
 }
 
 func (r *PipeWireRecorder) readLoop(stdout io.ReadCloser, doneCh chan struct{}) {
@@ -502,7 +533,7 @@ func (r *PipeWireRecorder) readLoop(stdout io.ReadCloser, doneCh chan struct{}) 
 			}
 			r.mu.Unlock()
 			if capturing {
-				r.latestRMSBits.Store(math.Float32bits(pcm16RMS(tmp[:n])))
+				r.recordChunkRMS(pcm16RMS(tmp[:n]))
 				r.pcmChunks.Add(1)
 			}
 		}
