@@ -17,9 +17,11 @@ import (
 )
 
 const (
-	SampleRate       = 16000
-	BYTES_PER_SAMPLE = 2
-	minRingBufferMs  = 250
+	SampleRate        = 16000
+	BYTES_PER_SAMPLE  = 2
+	minRingBufferMs   = 250
+	maxCaptureBytes   = 10 * 60 * SampleRate * BYTES_PER_SAMPLE
+	maxRetainedBufCap = 512 * 1024
 )
 
 type RecordedAudio struct {
@@ -496,7 +498,13 @@ func (r *PipeWireRecorder) readLoop(stdout io.ReadCloser, doneCh chan struct{}) 
 			r.mu.Lock()
 			capturing := r.capturing
 			if capturing {
-				r.buf = append(r.buf, tmp[:n]...)
+				if rem := maxCaptureBytes - len(r.buf); rem > 0 {
+					chunk := tmp[:n]
+					if len(chunk) > rem {
+						chunk = chunk[:rem]
+					}
+					r.buf = append(r.buf, chunk...)
+				}
 			} else if r.ring != nil {
 				r.ring.Write(tmp[:n])
 			}
@@ -592,7 +600,11 @@ func (r *PipeWireRecorder) Stop() *RecordedAudio {
 	r.onDemand = false
 	raw := make([]byte, len(r.buf))
 	copy(raw, r.buf)
-	r.buf = r.buf[:0]
+	if cap(r.buf) > maxRetainedBufCap {
+		r.buf = nil
+	} else {
+		r.buf = r.buf[:0]
+	}
 	stderrTail := r.stderrTail
 	preRollMs := r.preRollMs
 	enabled := r.enabled

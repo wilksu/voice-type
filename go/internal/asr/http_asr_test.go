@@ -47,7 +47,8 @@ func TestHTTPASRLlamaChatAndEchoRetry(t *testing.T) {
 			return
 		}
 		var req struct {
-			Messages []struct {
+			CachePrompt *bool `json:"cache_prompt"`
+			Messages    []struct {
 				Role    string          `json:"role"`
 				Content json.RawMessage `json:"content"`
 			} `json:"messages"`
@@ -55,6 +56,9 @@ func TestHTTPASRLlamaChatAndEchoRetry(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		if req.CachePrompt == nil || *req.CachePrompt {
+			t.Errorf("expected cache_prompt=false, got %v", req.CachePrompt)
 		}
 		n := calls.Add(1)
 		// Verify user message contains ONLY input_audio WAV base64 (no text prompt)
