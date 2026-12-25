@@ -1,6 +1,8 @@
 # voice-type
 
-本地中英双语（含中英混输）Linux Wayland 后台语音输入服务，专为 **KDE Plasma / Bazzite** 等 Wayland 桌面打造，支持 `SenseVoice-Small` CPU 极速识别、`Qwen3-ASR-0.6B` 本地 ONNX 识别，以及基于 `http-asr` 的外部 HTTP 推理服务（本地 Vulkan GPU `Qwen3-ASR-1.7B` GGUF、OpenAI 兼容接口或 `whisper-server`），并内置低干扰剪贴板上屏与热词支持。
+**中文** | [English](README.en.md)
+
+本地中英双语（含中英混输）Linux Wayland 后台语音输入服务，专为 **KDE Plasma / Bazzite** 等 Wayland 桌面打造，支持 `SenseVoice-Small` CPU 极速识别、`Qwen3-ASR-0.6B` 本地 ONNX 识别，以及基于 `http-asr` 的外部 HTTP 推理服务（本地 Vulkan GPU `Qwen3-ASR-1.7B` GGUF、OpenAI 兼容接口或 `whisper-server`），并内置低干扰剪贴板上屏、自适应波形悬浮胶囊与动态热词支持。
 
 ## 目录结构
 
@@ -10,10 +12,15 @@ voice-type/
 ├── deploy/
 │   └── asr-server/
 │       └── compose.yaml # 可选 GPU GGUF 识别服务 Compose 模板
+├── docs/
+│   └── images/          # README 截图资源
 ├── scripts/
 │   ├── package.sh       # 一键测试并打绿色发布包
 │   ├── install.sh       # 一键安装 / 平滑升级脚本
 │   └── uninstall.sh     # 干净卸载脚本（可选 --purge）
+├── LICENSE              # MITNC-1.0 协议
+├── README.md            # 中文文档
+├── README.en.md         # English documentation
 └── dist/                # 编译产物（voice-type/ 与 voice-type-linux-amd64.tar.gz）
 ```
 
@@ -51,7 +58,7 @@ sudo apt update && sudo apt install -y pipewire-bin wl-clipboard ydotool python3
 守护进程需要读取 `/dev/input/event*` 监听全局热键，并通过 `/dev/uinput` 驱动 `ydotoold` 模拟 `Ctrl+V`：
 
 ```bash
-# 1. 将当前用户加入 input 组（执行后需注销并重新登录生效）
+# 1. 将当前用户加入 input 组
 sudo usermod -aG input "$USER"
 
 # 2. 添加 udev 规则授予 input 组读写 /dev/uinput 权限并立即生效
@@ -59,6 +66,8 @@ echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput
 sudo udevadm control --reload-rules
 sudo udevadm trigger /dev/uinput
 ```
+
+> **重要**：执行 `usermod -aG input "$USER"` 后**必须注销并重新登录（或重启）**，用户组权限才会生效；否则 `voice-type doctor` 会提示 `NO READABLE KEYBOARDS`，无法监听全局热键。
 
 ## 安装与升级
 
@@ -78,6 +87,9 @@ bash scripts/install.sh --tarball dist/voice-type-linux-amd64.tar.gz
 
 # 首次安装直接采用 Qwen3-ASR-0.6B（自动下载模型并写入默认引擎配置）
 bash scripts/install.sh --engine qwen3-asr
+
+# 已手动放好模型时可跳过下载
+bash scripts/install.sh --skip-model
 ```
 
 ### 方式二：手动从压缩包安装
@@ -88,12 +100,12 @@ mkdir -p ~/.local/opt ~/.local/bin
 tar -xzf voice-type-linux-amd64.tar.gz -C ~/.local/opt/
 ln -sfn ~/.local/opt/voice-type/voice-type ~/.local/bin/voice-type
 
-# 2. 检查系统依赖与权限（确保在 input 组且有 pw-record / wl-copy / ydotool）
+# 2. 检查系统依赖与权限（确保已重新登录使 input 组生效，且具备 pw-record / wl-copy / ydotool）
 voice-type doctor
 
-# 3. 下载默认 SenseVoice-Small INT8 语音模型（默认 ModelScope 国内源）
+# 3. 准备模型（命令行自动下载，或参考下文手动下载放到对应目录）
 voice-type download-model
-# 或改用 Qwen3-ASR-0.6B 并初始化配置：
+# 如需改用 Qwen3-ASR-0.6B：
 # voice-type download-model -engine qwen3-asr
 # voice-type init-config -engine qwen3-asr
 
@@ -101,54 +113,84 @@ voice-type download-model
 voice-type service install
 ```
 
+## 快速上手与设置界面
+
+服务启动后即可在任意 Wayland 应用输入框中使用：
+
+1. **按住快捷键说话**：默认按住 **`右 Alt`（`KEY_RIGHTALT`）** 开始录音，屏幕底部弹出绿色自适应波形悬浮胶囊（可在设置页切换为按键开关模式，或改用 `F13`–`F24` 鼠标侧键）。
+2. **松开自动上屏**：松开按键后胶囊切换为蓝色识别波形，识别完成后自动通过剪贴板粘贴到当前焦点窗口，并在 `350ms` 后自动恢复原剪贴板（不污染 KDE Klipper 历史）。
+3. **随时打开 Web 设置页**：点击系统托盘图标或终端运行 `voice-type settings` 即可在浏览器中调整热键、切换识别引擎、编辑热词与测试 HTTP ASR 连接（热重载即时生效，5 分钟无操作自动关闭）：
+
+<p align="center">
+  <img src="docs/images/settings-webui.png" alt="voice-type Web 设置界面" width="640" />
+</p>
+
+> 遇到异常时，先运行 `voice-type doctor` 自检，或查看持久化日志 `~/.local/state/voice-type/voice-type.log`。
+
 ## 语音识别模型与接入方式
 
 当前共支持 **3 种引擎（5 种接入方式）**，均可在 `~/.config/voice-type/config.json` 或 `voice-type settings` 页面中切换（热重载生效，无需重启服务）。
 
+> **模型获取说明**：
+> - **本地 ONNX 模型（`sensevoice`、`qwen3-asr`）**：既支持 `voice-type download-model` 命令行一键下载（支持 `-source modelscope` 国内默认源 / `-source hf-mirror` 镜像源），也支持**手动下载后直接放到默认目录**（零配置自动识别），或在 `config.json` 中通过 `asr.model_dir` 指定任意自定义目录。
+> - **本机 GPU GGUF 模型（`http-asr` + `llama-server`）**：需自行下载 `.gguf` + `mmproj` 两个文件放到指定目录，再用 `voice-type asr-server` 一键托管容器。
+> - **远端 / 局域网 API（`http-asr` + `openai` / `whisper`）**：本机零模型下载，填入接口地址即可使用。
+
 ### 一览对比
 
-| 引擎 (`asr.engine`) | 协议 / 模型形态 | 默认模型与量化 | 模型体积 / 内存开销 | 热词 (`hotwords.txt`) | 适用场景 |
-| :--- | :--- | :--- | :--- | :---: | :--- |
-| **`sensevoice`**（默认） | 本地 ONNX（进程内 CPU） | `SenseVoice-Small` INT8 | 约 **229 MB** 磁盘 / 轻内存 | 不支持 | 零容器依赖、低配机 / 无独显日常使用 |
-| **`qwen3-asr`** | 本地 ONNX（进程内 CPU） | `Qwen3-ASR-0.6B` INT8 | 约 **942 MB** 磁盘 / ~2.4–2.6 GiB 内存 | 支持 | 无独显但追求更强中英混输与标点精度 |
-| **`http-asr`** (`llama-chat`) | 外部 `llama-server`（Vulkan GPU） | `Qwen3-ASR-1.7B-Q8_0.gguf` + `mmproj` | 约 **2.4 GiB** 磁盘 / ~3.2 GiB 显存 + ~0.5 GiB 内存（硬上限 3 GiB / 禁 Swap） | 支持 | **有核显/独显桌面首选**：~100–250ms 低延迟 + 高精度 |
-| **`http-asr`** (`openai`) | 外部 OpenAI `/v1/audio/transcriptions` | 任意云端或局域网模型（默认 `whisper-1`） | 本机零模型 | 支持（`prompt`） | 接入 OpenAI / Groq / 硅基流动 / `faster-whisper-server` / `Speaches` |
-| **`http-asr`** (`whisper`) | 外部 `whisper.cpp` `/inference` | 任意 `ggml` Whisper 模型 | 本机零模型 | 支持（`prompt`） | 已有 `whisper-server` 服务时直接接入 |
+| 引擎 (`asr.engine`) | 协议 / 模型形态 | 支持模型与默认量化 | 命令行自动下载 | 手动存放默认目录 | 热词 (`hotwords.txt`) | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- | :---: | :--- |
+| **`sensevoice`**（默认） | 本地 ONNX（进程内 CPU） | `SenseVoice-Small` INT8 / FP32（~229 MB） | `voice-type download-model` | `~/.local/share/voice-type/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/` | 不支持 | 零容器依赖、低配机 / 无独显日常使用 |
+| **`qwen3-asr`** | 本地 ONNX（进程内 CPU） | `Qwen3-ASR-0.6B` INT8 / FP32（~942 MB，峰值 ~2.5 GiB 内存） | `voice-type download-model -engine qwen3-asr` | `~/.local/share/voice-type/models/sherpa-onnx-qwen3-asr-0.6B-int8/` | 支持 | 无独显但追求更强中英混输与标点精度 |
+| **`http-asr`** (`llama-chat`) | 外部 `llama-server`（Vulkan GPU） | `Qwen3-ASR-1.7B` GGUF + `mmproj`（推荐 `Q8_0`，~2.4 GiB，~3.2 GiB 显存 + ~0.5 GiB 内存） | 不适用（需手动下载 GGUF） | `~/.local/share/voice-type/models/qwen3-asr-1.7b-gguf/` | 支持 | **有核显/独显桌面首选**：~100–250ms 低延迟 + 高精度 |
+| **`http-asr`** (`openai`) | 外部 OpenAI `/v1/audio/transcriptions` | 任意兼容模型（默认 `whisper-1`） | 无需本地模型 | 无需本地目录 | 支持（`prompt`） | 接入 OpenAI / Groq / 硅基流动 / `faster-whisper-server` / `Speaches` |
+| **`http-asr`** (`whisper`) | 外部 `whisper.cpp` `/inference` | 任意 `ggml` Whisper 模型 | 无需本地模型 | 无需本地目录 | 支持（`prompt`） | 已有 `whisper-server` 服务时直接接入 |
 
-> 超过分段阈值的长录音均由内置 VAD/静音切片自动分段识别并拼接（`qwen3-asr` 18s 分段，`http-asr` 30s 分段）。
+> 超过分段阈值的长录音均由内置静音切片自动分段识别并拼接（`qwen3-asr` 18s 分段，`http-asr` 30s 分段）。
 
 ---
 
 ### 1. `sensevoice`（本地 CPU 极速，默认）
 
-- **默认模型**：`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`（INT8，总下载体积约 **229 MB**）
-- **存放路径**：`~/.local/share/voice-type/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/`
-- **必需文件**：`model.int8.onnx`（或 `model.onnx`）、`tokens.txt`
-- **可靠来源与下载方式**（支持命令行自动下载，或手动下载上述文件后放入该目录）：
-  - 国内默认源（`-source modelscope`）：`https://modelscope.cn/models/gomodels/sherpa`
-  - 官方维护者镜像（`-source hf-mirror`，上游为 Hugging Face `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`）：`https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`
-
-```bash
-voice-type download-model                      # 默认 ModelScope 国内源
-voice-type download-model -source hf-mirror    # 官方仓库 hf-mirror 镜像源
-```
+- **命令行下载**：
+  ```bash
+  voice-type download-model                      # 默认 ModelScope 国内源
+  voice-type download-model -source hf-mirror    # 官方仓库 hf-mirror 镜像源
+  ```
+- **手动下载与目录结构**：从以下任一来源下载后，放到 `~/.local/share/voice-type/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/`（`model.int8.onnx` 或 `model.onnx` 二选一均可）：
+  - ModelScope：`https://modelscope.cn/models/gomodels/sherpa`
+  - Hugging Face 官方：`https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`（国内镜像：`https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`）
+  ```text
+  ~/.local/share/voice-type/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
+  ├── model.int8.onnx   # 或 model.onnx
+  └── tokens.txt
+  ```
 
 ### 2. `qwen3-asr`（本地 CPU 高精度 ONNX）
 
-- **默认模型**：`sherpa-onnx-qwen3-asr-0.6B-int8`（INT8，总下载体积约 **942 MB**，加载后推理峰值内存约 **2.4–2.6 GiB**）
-- **存放路径**：`~/.local/share/voice-type/models/sherpa-onnx-qwen3-asr-0.6B-int8/`
-- **必需文件**：`conv_frontend.onnx`、`encoder.int8.onnx`、`decoder.int8.onnx` 与 `tokenizer/` 目录（含 `vocab.json`、`merges.txt`、`config.json`、`tokenizer_config.json`、`preprocessor_config.json`、`chat_template.json`）
-- **可靠来源与下载方式**（文件较大请预留约 1 GB 空间与带宽；也支持手动下载后按上述结构放入该目录）：
-  - 官方 sherpa-onnx 维护者源（`-source hf-mirror`，上游为 Hugging Face `csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25`）：`https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25`
-  - 国内默认加速源（`-source modelscope`，社区转存）：`https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx`
-
-```bash
-voice-type download-model -engine qwen3-asr                  # 默认 ModelScope 源
-voice-type download-model -engine qwen3-asr -source hf-mirror # 备选 hf-mirror 源
-voice-type settings                                           # 或在 config.json 中设 engine="qwen3-asr"
-```
-
-- **内存提示**：建议保持 `asr.idle_unload_sec: 600`（闲置 10 分钟自动释放回操作系统）。
+- **命令行下载**（总下载体积约 **942 MB**，加载后峰值内存约 **2.4–2.6 GiB**）：
+  ```bash
+  voice-type download-model -engine qwen3-asr                   # 默认 ModelScope 源
+  voice-type download-model -engine qwen3-asr -source hf-mirror # 官方 hf-mirror 源
+  voice-type settings                                           # 或在 config.json 中设 engine="qwen3-asr"
+  ```
+- **手动下载与目录结构**：放到 `~/.local/share/voice-type/models/sherpa-onnx-qwen3-asr-0.6B-int8/`：
+  - Hugging Face 官方：`https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25`（国内镜像：`https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25`）
+  - ModelScope 社区源：`https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx`（注意：手动从 ModelScope 下载时，需将 `model_0.6B/` 下的 3 个 `.onnx` 文件移到模型根目录，不要保留 `model_0.6B/` 这一层子目录）
+  ```text
+  ~/.local/share/voice-type/models/sherpa-onnx-qwen3-asr-0.6B-int8/
+  ├── conv_frontend.onnx
+  ├── encoder.int8.onnx   # 或 encoder.onnx
+  ├── decoder.int8.onnx   # 或 decoder.onnx
+  └── tokenizer/
+      ├── vocab.json
+      ├── merges.txt
+      ├── config.json
+      ├── tokenizer_config.json
+      ├── preprocessor_config.json
+      └── chat_template.json
+  ```
+- **内存提示**：建议保持 `asr.idle_unload_sec: 600`（闲置 10 分钟自动卸载模型释放内存）。
 
 ### 3. `http-asr` — 方式 A：本机 GPU `Qwen3-ASR-1.7B` GGUF（`asr-server` / Compose）
 
@@ -160,23 +202,25 @@ voice-type settings                                           # 或在 config.js
   - `voice-type` 本体（守护进程 + `hud.py` 浮窗 + `ydotoold`）：合计约 **60–80 MiB** 内存，0 显存，待机几乎 0 CPU。
   - `voice-type-asr-server`（`Qwen3-ASR-1.7B-Q8_0` Vulkan）：约 **3.2 GiB** 显存 + **450–500 MiB** 内存（需 ≥4 GiB 可用显存）。
 - **默认内置的内存防护**（`voice-type asr-server` 与 `compose.yaml` 均已启用）：
-  - **`--cache-ram 0 --no-cache-prompt --no-cache-idle-slots`**，且 HTTP 请求体显式携带 **`"cache_prompt": false`**：禁用 `llama-server` 默认的 `8192 MiB` 内存 prompt 缓存。语音识别每次音频输入都不同，若不关闭会持续缓存各段音频的 KV 状态直至把宿主机内存与 Swap 吃满。
-  - **`--threads-http 2` + `MALLOC_ARENA_MAX=2`**：限制 HTTP 线程池与 glibc 内存 arena 数量，避免高核数 CPU 上产生大量 64 MiB 级独立堆碎片。
+  - **`--cache-ram 0 --no-cache-prompt --no-cache-idle-slots`**，且 HTTP 请求体显式携带 **`"cache_prompt": false`**：禁用 `llama-server` 默认的 `8192 MiB` 内存 prompt 缓存，防止每次音频输入不断堆积 KV 状态吃满宿主机内存与 Swap。
+  - **`--threads-http 2` + `MALLOC_ARENA_MAX=2`**：限制 HTTP 线程池与 glibc 内存 arena 数量，减少高核数 CPU 上的堆碎片。
   - **`--memory 3g --memory-swap 3g`**（Compose 中为 `mem_limit: 3g` / `memswap_limit: 3g`）：容器内存硬上限 `3 GiB` 且禁止使用宿主机 Swap。
-- **自建外部 `llama-server` 提示**：如不使用内置命令/Compose 而是手动启动 `llama-server` 供 `http-asr` 调用，请务必加上 `--cache-ram 0 --no-cache-prompt --no-cache-idle-slots`。
+- **自建外部 `llama-server` 提示**：如手动启动 `llama-server` 供 `http-asr` 调用，请务必加上 `--cache-ram 0 --no-cache-prompt --no-cache-idle-slots`。
 
-#### 依赖与模型来源（总计约 2.4 GiB，需自行下载）
+#### 依赖与模型准备（总计约 2.4 GiB，需手动下载）
 
 - **容器运行时**：`podman`（Fedora / Bazzite 推荐）或 `docker`
   - 推理镜像：`ghcr.io/ggml-org/llama.cpp:server-vulkan`（国内可用 `ghcr.nju.edu.cn/ggml-org/llama.cpp:server-vulkan`）
 - **GPU 设备**：宿主机可用的 Vulkan 设备 `/dev/dri`（AMD / Intel 核显与独显免配即用；纯 NVIDIA 闭源驱动容器需另配 NVIDIA Container Toolkit / CDI 或改用 CUDA 镜像）
-- **GGUF 模型文件**（`voice-type download-model` 仅负责 ONNX，不下载 GGUF；请自行下载以下两个文件并放入专用目录 `~/.local/share/voice-type/models/qwen3-asr-1.7b-gguf/`）：
-  - `Qwen3-ASR-1.7B-Q8_0.gguf`（主解码器权重，约 **2.0 GiB**）
-  - `mmproj-Qwen3-ASR-1.7B-Q8_0.gguf`（音频编码投影文件，约 **339 MiB**，**缺一不可**）
-  - **推荐官方来源**（`llama.cpp` 官方组织 `ggml-org` 维护）：
-    - Hugging Face 官方仓库：<https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF>
-    - 国内镜像：<https://hf-mirror.com/ggml-org/Qwen3-ASR-1.7B-GGUF>
-  - 下载后确认两个 `.gguf` 文件均已放到 `~/.local/share/voice-type/models/qwen3-asr-1.7b-gguf/`，即可执行 `voice-type asr-server check` 校验。如使用其他量化文件名（例如 `BF16` / `Q4_K_M`），可通过 `-model-file` / `-mmproj-file` 或环境变量 `VOICE_TYPE_GGUF_MODEL` / `VOICE_TYPE_GGUF_MMPROJ` 指定。
+- **GGUF 模型文件**（`voice-type download-model` 仅负责 ONNX，不下载 GGUF）：
+  - Hugging Face 官方仓库：<https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF>
+  - 国内镜像：<https://hf-mirror.com/ggml-org/Qwen3-ASR-1.7B-GGUF>
+  - 下载后将以下两个文件放到 `~/.local/share/voice-type/models/qwen3-asr-1.7b-gguf/`（如使用 `BF16` / `Q4_K_M` 等其他量化文件名，可通过 `-model-file` / `-mmproj-file` 或环境变量 `VOICE_TYPE_GGUF_MODEL` / `VOICE_TYPE_GGUF_MMPROJ` 指定）：
+  ```text
+  ~/.local/share/voice-type/models/qwen3-asr-1.7b-gguf/
+  ├── Qwen3-ASR-1.7B-Q8_0.gguf         # 主解码器权重（~2.0 GiB）
+  └── mmproj-Qwen3-ASR-1.7B-Q8_0.gguf  # 音频编码投影文件（~339 MiB，缺一不可）
+  ```
 
 #### 使用内置命令一键托管与激活（推荐）
 
@@ -221,10 +265,10 @@ docker compose -f deploy/asr-server/compose.yaml up -d
 
 ### 4. `http-asr` — 方式 B / C：接入 OpenAI 兼容 API 或 `whisper-server`
 
-除 `llama-server` 外，`engine: "http-asr"` 还支持本机零模型下载、直接调用外部 HTTP 服务（可在 `voice-type settings` 页直接填入并点击“测试”验证连通性）：
+除 `llama-server` 外，`engine: "http-asr"` 还支持本机零模型下载、直接调用外部 HTTP 服务（可在 `voice-type settings` 页直接填入并点击「测试」验证连通性）：
 
 - **OpenAI `/v1/audio/transcriptions` 兼容接口**（如 OpenAI、Groq、硅基流动、局域网 `faster-whisper-server` / `Speaches`）：
-  - 在设置页选择引擎 `http-asr`、接口协议选 `OpenAI (/v1/audio/transcriptions)`，展开填入 `模型名称`（`http_model`，未填默认发送 `whisper-1`）与 `API Key`（`http_api_key`）。
+  - 在设置页选择引擎 `http-asr`、接口协议选 `OpenAI (/v1/audio/transcriptions)`，填入 `模型名称`（`http_model`，未填默认发送 `whisper-1`）与 `API Key`（`http_api_key`）。
   - 对应 `config.json` 示例：
 
 ```json
@@ -275,6 +319,7 @@ bash scripts/uninstall.sh --purge
 
 ## 常用配置说明
 
+- `asr.model_dir`：可选自定义模型目录路径；留空时自动使用所选引擎对应的默认目录 `~/.local/share/voice-type/models/<model>/`。
 - `asr.idle_unload_sec`：默认 `600`（本地 `sensevoice` / `qwen3-asr` 闲置 10 分钟自动卸载模型释放内存；设 `0` 常驻内存）。
 - `asr.num_threads`：默认 `0`（根据 CPU 核数与系统总内存自动定档，低配机限制为 `1–2` 线程，高配机上限 `8` 线程）。
 - `hotkey.key`：除常用修饰键（如 `KEY_RIGHTALT`）外支持 `KEY_F13`–`KEY_F24`，可将鼠标侧键映射为 `KEY_F13` 以避免 `Alt` 抢占浏览器/Electron 菜单焦点。
@@ -297,3 +342,11 @@ voice-type asr-server status    # 查看可选 GPU GGUF 识别服务状态
 ```bash
 bash scripts/package.sh
 ```
+
+## 许可证
+
+本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。
+
+- 对除 Anthropic 以外的所有个人、高校、企业和组织，授权范围与标准 MIT 协议基本一致（可自由使用、修改、分发和商用）。
+- 明确排除 Anthropic, PBC 及其关联方与 AI 系统/爬虫的访问、训练与使用，并保留文本与数据挖掘（TDM）权利。
+- 注：该协议属于**源码可用（Source-Available）**协议，并非 OSI 认证开源协议；完整条款请查阅 [LICENSE](LICENSE)。
