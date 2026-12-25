@@ -149,8 +149,8 @@ func (h *hudClient) show(state, text string) {
 	h.send(map[string]any{"action": "show", "state": state, "text": text})
 }
 
-func (h *hudClient) setLevel(level float64, silent bool) {
-	h.send(map[string]any{"action": "level", "level": level, "silent": silent})
+func (h *hudClient) setLevel(level float64) {
+	h.send(map[string]any{"action": "level", "level": level})
 }
 
 func (h *hudClient) hide() {
@@ -313,9 +313,9 @@ func (n *StatusNotifier) OnListeningStart() {
 	}
 }
 
-func (n *StatusNotifier) OnListeningLevel(level float64, silent bool) {
+func (n *StatusNotifier) OnListeningLevel(level float64) {
 	if n.mode == "hud" && n.hud != nil {
-		n.hud.setLevel(level, silent)
+		n.hud.setLevel(level)
 	}
 }
 

@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,14 +43,66 @@ func ComputeRMS(samples []float32) float64 {
 	return math.Sqrt(sum / float64(len(samples)))
 }
 
-// NormalizeMeterLevel maps raw PCM RMS [0.0, 1.0] into a perceptually calibrated
-// dB meter level [0.0, 1.0] across [-44 dB, -20 dB] with a noise gate <= 0.006.
-func NormalizeMeterLevel(rms float32) float64 {
-	if rms <= 0.006 {
+// AdaptiveMeter normalizes raw PCM RMS into [0.0, 1.0] for the HUD waveform
+// by continuously adapting to the active microphone's noise floor and speech
+// envelope, so far-field or low-gain microphones animate as crisply as loud ones.
+type AdaptiveMeter struct {
+	mu         sync.Mutex
+	noiseFloor float64
+	peakRef    float64
+	hasFloor   bool
+}
+
+func NewAdaptiveMeter() *AdaptiveMeter {
+	return &AdaptiveMeter{
+		noiseFloor: 0.0008,
+		peakRef:    0.015,
+	}
+}
+
+func (m *AdaptiveMeter) Level(rms float32) float64 {
+	r := float64(rms)
+	if r <= 0.0003 {
 		return 0
 	}
-	db := 20.0 * math.Log10(float64(rms))
-	norm := (db + 44.0) / 24.0
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.hasFloor {
+		m.noiseFloor = math.Min(r, 0.004)
+		m.hasFloor = true
+	} else if r < m.noiseFloor {
+		m.noiseFloor = m.noiseFloor*0.75 + r*0.25
+	} else if r < m.noiseFloor*1.6 {
+		m.noiseFloor = m.noiseFloor*0.985 + r*0.015
+	}
+	if m.noiseFloor < 0.0003 {
+		m.noiseFloor = 0.0003
+	} else if m.noiseFloor > 0.008 {
+		m.noiseFloor = 0.008
+	}
+
+	gate := math.Max(0.0006, m.noiseFloor*1.45)
+	if r <= gate {
+		m.peakRef = math.Max(gate*3.0, m.peakRef*0.992)
+		return 0
+	}
+
+	if r > m.peakRef {
+		m.peakRef = m.peakRef*0.45 + r*0.55
+	} else {
+		m.peakRef = math.Max(gate*3.0, m.peakRef*0.985)
+	}
+	if m.peakRef < 0.004 {
+		m.peakRef = 0.004
+	} else if m.peakRef > 0.35 {
+		m.peakRef = 0.35
+	}
+
+	floorDB := 20.0 * math.Log10(gate)
+	ceilDB := math.Max(floorDB+14.0, 20.0*math.Log10(m.peakRef))
+	norm := (20.0*math.Log10(r) - floorDB) / (ceilDB - floorDB)
 	if norm < 0 {
 		return 0
 	}
@@ -59,8 +112,8 @@ func NormalizeMeterLevel(rms float32) float64 {
 	return norm
 }
 
-// NormalizePeak applies linear gain (capped at 6.0x) when peak speech amplitude
-// falls in the quiet range [0.02, 0.55), targeting 0.75 without amplifying silence.
+// NormalizePeak applies linear gain (capped at 12.0x) when peak speech amplitude
+// falls in the quiet range [0.004, 0.55), targeting 0.75 without amplifying digital silence.
 func NormalizePeak(samples []float32) []float32 {
 	if len(samples) == 0 {
 		return samples
@@ -72,12 +125,12 @@ func NormalizePeak(samples []float32) []float32 {
 			peak = a
 		}
 	}
-	if peak < 0.02 || peak >= 0.55 {
+	if peak < 0.004 || peak >= 0.55 {
 		return samples
 	}
 	gain := 0.75 / peak
-	if gain > 6.0 {
-		gain = 6.0
+	if gain > 12.0 {
+		gain = 12.0
 	}
 	out := make([]float32, len(samples))
 	for i, s := range samples {
@@ -95,38 +148,65 @@ func NormalizePeak(samples []float32) []float32 {
 type SpeechStats struct {
 	TotalRMS     float64
 	PeakFrameRMS float64
+	NoiseFloor   float64
 	ActiveFrames int
 }
 
-// AnalyzeSpeech checks whether samples contain active speech frames above typical
-// background fan/mic hum while allowing brief quiet utterances inside longer holds.
+// AnalyzeSpeech checks whether samples contain active speech above the recording's
+// own noise floor (adaptive SNR) or absolute speech energy, rejecting digital silence
+// and flat steady background hum while accepting quiet/low-gain microphones.
 func AnalyzeSpeech(samples []float32, sampleRate int) (bool, SpeechStats) {
 	totalRMS := ComputeRMS(samples)
 	stats := SpeechStats{TotalRMS: totalRMS}
-	if len(samples) == 0 || totalRMS < 0.002 {
+	if len(samples) == 0 {
 		return false, stats
 	}
 
 	frameSize := sampleRate / 20 // 50ms
 	if frameSize <= 0 || len(samples) < frameSize {
 		stats.PeakFrameRMS = totalRMS
-		if totalRMS >= 0.009 {
+		stats.NoiseFloor = totalRMS
+		if totalRMS >= 0.004 {
 			stats.ActiveFrames = 1
 			return true, stats
 		}
 		return false, stats
 	}
 
+	numFrames := len(samples) / frameSize
+	frames := make([]float64, 0, numFrames)
 	for i := 0; i+frameSize <= len(samples); i += frameSize {
 		frameRMS := ComputeRMS(samples[i : i+frameSize])
+		frames = append(frames, frameRMS)
 		if frameRMS > stats.PeakFrameRMS {
 			stats.PeakFrameRMS = frameRMS
 		}
-		if frameRMS >= 0.009 {
+	}
+	if stats.PeakFrameRMS < 0.0005 {
+		return false, stats
+	}
+
+	sorted := make([]float64, len(frames))
+	copy(sorted, frames)
+	sort.Float64s(sorted)
+	noiseFloor := sorted[len(sorted)/5] // 20th percentile
+	stats.NoiseFloor = noiseFloor
+
+	adaptiveThresh := math.Max(0.0022, noiseFloor*2.2)
+	absFrames := 0
+	for _, f := range frames {
+		if f >= adaptiveThresh {
 			stats.ActiveFrames++
 		}
+		if f >= 0.009 {
+			absFrames++
+		}
 	}
-	return stats.ActiveFrames >= 2, stats
+
+	if absFrames >= 2 || stats.PeakFrameRMS >= 0.015 {
+		return true, stats
+	}
+	return stats.PeakFrameRMS >= 0.0028 && stats.ActiveFrames >= 2, stats
 }
 
 // HasSpeech returns true only when audio has enough active speech frames above
@@ -145,6 +225,7 @@ type VoiceTypeApp struct {
 	polisher *polish.DoubaoPolisher
 	injector *injector.WaylandTextInjector
 	notifier *notify.StatusNotifier
+	meter    *AdaptiveMeter
 
 	mu            sync.Mutex
 	processMu     sync.Mutex
@@ -179,6 +260,7 @@ func New(cfgPath string, cfg config.AppConfig) *VoiceTypeApp {
 		polisher: polisher,
 		injector: injector.NewWaylandTextInjector(cfg.Injector),
 		notifier: notify.NewStatusNotifier(cfg.Notify),
+		meter:    NewAdaptiveMeter(),
 		reloadCh: make(chan struct{}, 1),
 	}
 	app.wireASRHotwords(asrRec)
@@ -323,9 +405,7 @@ func (a *VoiceTypeApp) stopMeterLocked() {
 }
 
 func (a *VoiceTypeApp) meterLoop(sid int64, stopCh <-chan struct{}, notifier *notify.StatusNotifier) {
-	started := time.Now()
-	heardSpeech := false
-	ticker := time.NewTicker(45 * time.Millisecond)
+	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -337,14 +417,12 @@ func (a *VoiceTypeApp) meterLoop(sid int64, stopCh <-chan struct{}, notifier *no
 		if sid != a.sessionID.Load() || a.quitting.Load() {
 			return
 		}
-		rms, hasSamples := a.recorder.CurrentLevel()
-		if rms >= 0.009 {
-			heardSpeech = true
+		rms, hasSamples := a.recorder.ConsumeLevel()
+		level := 0.0
+		if hasSamples {
+			level = a.meter.Level(rms)
 		}
-		elapsed := time.Since(started)
-		silentWarn := (!hasSamples && elapsed >= 1000*time.Millisecond) ||
-			(!heardSpeech && elapsed >= 1500*time.Millisecond)
-		notifier.OnListeningLevel(NormalizeMeterLevel(rms), silentWarn)
+		notifier.OnListeningLevel(level)
 	}
 }
 
@@ -428,8 +506,8 @@ func (a *VoiceTypeApp) processAudio(sid int64, samples []float32, sampleRate int
 	ok, speechStats := AnalyzeSpeech(samples, sampleRate)
 	if !ok {
 		inj.CancelBackup()
-		logger.Infof("[sid=%d] Dropped: no active speech (audio=%.2fs rms=%.4f peak_frame=%.4f active_frames=%d)",
-			sid, durationSec, speechStats.TotalRMS, speechStats.PeakFrameRMS, speechStats.ActiveFrames)
+		logger.Infof("[sid=%d] Dropped: no active speech (audio=%.2fs rms=%.4f peak_frame=%.4f floor=%.4f active_frames=%d)",
+			sid, durationSec, speechStats.TotalRMS, speechStats.PeakFrameRMS, speechStats.NoiseFloor, speechStats.ActiveFrames)
 		notifier.OnDone("")
 		return
 	}
@@ -496,15 +574,17 @@ func (a *VoiceTypeApp) processAudio(sid int64, samples []float32, sampleRate int
 
 	totalMs := time.Since(t0).Milliseconds()
 	if logTranscript {
-		logger.Debugf("[sid=%d] Done total=%dms (asr=%dms polish=%dms[%s] mod_wait=%dms inject=%dms[backup=%dms(%s) wl_copy=%dms paste_delay=%dms ydotool=%dms restore_delay=%dms]) %q -> %q",
-			sid, totalMs, asrMs, polishMs, polishStatus, modWaitMs,
-			injStats.TotalMs, injStats.ReadClipMs, injStats.BackupStatus, injStats.WriteClipMs,
-			injStats.PasteDelayMs, injStats.YdotoolMs, injStats.RestoreDelayMs, rawText, finalText)
-	} else {
-		logger.Infof("[sid=%d] Done total=%dms (asr=%dms polish=%dms[%s] mod_wait=%dms inject=%dms[backup=%dms(%s) wl_copy=%dms paste_delay=%dms ydotool=%dms restore_delay=%dms]) len=%d->%d",
+		logger.Debugf("[sid=%d] Done total=%dms (asr=%dms polish=%dms[%s] mod_wait=%dms inject=%dms[backup=%dms(%s) wl_copy=%dms paste_delay=%dms ydotool=%dms restore_delay=%dms] rms=%.4f peak=%.4f floor=%.4f) %q -> %q",
 			sid, totalMs, asrMs, polishMs, polishStatus, modWaitMs,
 			injStats.TotalMs, injStats.ReadClipMs, injStats.BackupStatus, injStats.WriteClipMs,
 			injStats.PasteDelayMs, injStats.YdotoolMs, injStats.RestoreDelayMs,
+			speechStats.TotalRMS, speechStats.PeakFrameRMS, speechStats.NoiseFloor, rawText, finalText)
+	} else {
+		logger.Infof("[sid=%d] Done total=%dms (asr=%dms polish=%dms[%s] mod_wait=%dms inject=%dms[backup=%dms(%s) wl_copy=%dms paste_delay=%dms ydotool=%dms restore_delay=%dms] rms=%.4f peak=%.4f floor=%.4f) len=%d->%d",
+			sid, totalMs, asrMs, polishMs, polishStatus, modWaitMs,
+			injStats.TotalMs, injStats.ReadClipMs, injStats.BackupStatus, injStats.WriteClipMs,
+			injStats.PasteDelayMs, injStats.YdotoolMs, injStats.RestoreDelayMs,
+			speechStats.TotalRMS, speechStats.PeakFrameRMS, speechStats.NoiseFloor,
 			len([]rune(rawText)), len([]rune(finalText)))
 	}
 	notifier.OnDone(FormatPreviewText(finalText, 36))

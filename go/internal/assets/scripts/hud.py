@@ -36,11 +36,6 @@ window.voice-hud-window {
     border-radius: 16px;
     padding: 6px 14px;
 }
-.voice-hud-warn {
-    color: #fbbf24;
-    font-size: 12px;
-    font-weight: 500;
-}
 """
 
 
@@ -89,12 +84,10 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
             self._bottom_percent = _clamp_bottom_percent(pct)
             self._window: Gtk.Window | None = None
             self._meter: Gtk.DrawingArea | None = None
-            self._label: Gtk.Label | None = None
             self._state: str = "listening"
             self._target_level: float = 0.0
             self._history: list[float] = [0.0] * 5
             self._bar_levels: list[float] = [0.0] * len(_BAR_ENVELOPE)
-            self._silent_warn: bool = False
             self._phase: float = 0.0
             self._anim_source_id: int | None = None
 
@@ -132,18 +125,6 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
             self._target_level = 0.0
             self._history = [0.0] * 5
             self._bar_levels = [0.0] * len(_BAR_ENVELOPE)
-            self._silent_warn = False
-
-        def _set_warn_visible(self, visible: bool) -> None:
-            if self._label is None or self._window is None:
-                return
-            if visible:
-                if not self._label.get_visible():
-                    self._label.show()
-            else:
-                if self._label.get_visible():
-                    self._label.hide()
-                    self._window.resize(1, 1)
 
         def _tick_anim(self) -> bool:
             self._phase += 0.30
@@ -173,8 +154,6 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
 
             if self._state == "processing":
                 cr.set_source_rgba(0.376, 0.647, 0.980, 0.96)  # #60a5fa
-            elif self._silent_warn:
-                cr.set_source_rgba(0.984, 0.749, 0.141, 0.96)  # #fbbf24
             else:
                 cr.set_source_rgba(0.204, 0.827, 0.600, 0.96)  # #34d399
 
@@ -182,8 +161,6 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
                 if self._state == "processing":
                     wave = 0.5 + 0.5 * math.sin(self._phase * 1.15 - i * 0.65)
                     h = 4.0 + wave * 13.0
-                elif self._silent_warn:
-                    h = 4.0
                 else:
                     lvl = self._bar_levels[i]
                     if lvl <= 0.015:
@@ -248,13 +225,7 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
             meter.set_valign(Gtk.Align.CENTER)
             meter.connect("draw", self._draw_meter)
 
-            label = Gtk.Label(label="无声音")
-            label.set_no_show_all(True)
-            label.get_style_context().add_class("voice-hud-warn")
-            label.hide()
-
             pill.pack_start(meter, False, False, 0)
-            pill.pack_start(label, False, False, 0)
             win.add(pill)
 
             self.hold()
@@ -262,7 +233,6 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
 
             self._window = win
             self._meter = meter
-            self._label = label
 
             _log_stderr(
                 f"hud backend=gtk3-layer-shell bottom_percent={self._bottom_percent:.1f}"
@@ -276,7 +246,7 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
                 self.quit()
                 return False
 
-            if self._window is None or self._meter is None or self._label is None:
+            if self._window is None or self._meter is None:
                 return False
 
             if action == "config":
@@ -297,7 +267,6 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
             if action == "hide":
                 self._stop_anim()
                 self._reset_levels()
-                self._set_warn_visible(False)
                 self._window.hide()
                 return False
 
@@ -311,10 +280,6 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
                 self._history.insert(0, lvl)
                 if len(self._history) > 5:
                     self._history.pop()
-                silent = bool(cmd.get("silent", False))
-                self._silent_warn = silent
-                if self._state == "listening":
-                    self._set_warn_visible(silent)
                 return False
 
             if action == "show":
@@ -325,12 +290,7 @@ def _run_gtk3_layer_shell(bottom_percent: float) -> int:
                     not self._window.get_visible() or prev_state != "listening"
                 ):
                     self._reset_levels()
-                elif self._state == "processing":
-                    self._silent_warn = False
 
-                self._set_warn_visible(
-                    self._state == "listening" and self._silent_warn
-                )
                 GtkLayerShell.set_keyboard_mode(
                     self._window, GtkLayerShell.KeyboardMode.NONE
                 )

@@ -51,14 +51,33 @@ func TestHasSpeech(t *testing.T) {
 	if !HasSpeech(longQuiet, sr) {
 		t.Fatalf("expected short quiet speech inside long hold to be accepted")
 	}
+
+	// Low-gain / far-field mic (e.g. PipeWire vol=0.50): noise floor ~0.0008,
+	// speech frames 0.005-0.007 (never crossing old 0.009 cutoff) -> must be accepted.
+	lowGain := make([]float32, sr*2)
+	for i := range lowGain {
+		lowGain[i] = 0.0008
+	}
+	for i := sr / 2; i < sr+sr/4; i++ {
+		lowGain[i] = 0.0062
+	}
+	if ok, st := AnalyzeSpeech(lowGain, sr); !ok {
+		t.Fatalf("expected low-gain speech above noise floor to be accepted, stats=%+v", st)
+	}
+
+	// Digital silence must be rejected
+	digitalSilence := make([]float32, sr)
+	if HasSpeech(digitalSilence, sr) {
+		t.Fatalf("expected digital silence to be rejected")
+	}
 }
 
 func TestNormalizePeak(t *testing.T) {
-	// Very quiet noise (<0.02) is untouched
-	noise := []float32{0.01, -0.015}
+	// Digital silence / sub-floor noise (<0.004) is untouched
+	noise := []float32{0.002, -0.003}
 	gotNoise := NormalizePeak(noise)
-	if gotNoise[0] != 0.01 || gotNoise[1] != -0.015 {
-		t.Fatalf("expected noise untouched, got %v", gotNoise)
+	if gotNoise[0] != 0.002 || gotNoise[1] != -0.003 {
+		t.Fatalf("expected sub-floor noise untouched, got %v", gotNoise)
 	}
 
 	// Normal loud speech (>=0.55) is untouched
@@ -75,26 +94,58 @@ func TestNormalizePeak(t *testing.T) {
 		t.Fatalf("expected ~[0.75, -0.375], got %v", gotQuiet)
 	}
 
-	// Very soft speech (peak=0.05 -> gain capped at 6.0x -> peak=0.30)
-	soft := []float32{0.05, -0.05}
+	// Low-gain far-field speech (peak=0.015 -> gain capped at 12.0x -> peak=0.18)
+	soft := []float32{0.015, -0.015}
 	gotSoft := NormalizePeak(soft)
-	if math.Abs(float64(gotSoft[0])-0.30) > 0.001 || math.Abs(float64(gotSoft[1])+0.30) > 0.001 {
-		t.Fatalf("expected gain capped at 6.0x -> [0.30, -0.30], got %v", gotSoft)
+	if math.Abs(float64(gotSoft[0])-0.18) > 0.001 || math.Abs(float64(gotSoft[1])+0.18) > 0.001 {
+		t.Fatalf("expected gain capped at 12.0x -> [0.18, -0.18], got %v", gotSoft)
 	}
 }
 
-func TestNormalizeMeterLevel(t *testing.T) {
-	if got := NormalizeMeterLevel(0.0); got != 0 {
+func TestAdaptiveMeter(t *testing.T) {
+	m := NewAdaptiveMeter()
+	if got := m.Level(0.0); got != 0 {
 		t.Fatalf("expected 0 for silence, got %v", got)
 	}
-	if got := NormalizeMeterLevel(0.005); got != 0 {
-		t.Fatalf("expected 0 below noise gate, got %v", got)
+	if got := m.Level(0.0002); got != 0 {
+		t.Fatalf("expected 0 for sub-floor silence, got %v", got)
 	}
-	mid := NormalizeMeterLevel(0.025) // ~ -32 dB -> (-32 + 44) / 24 = 0.50
-	if math.Abs(mid-0.5) > 0.03 {
-		t.Fatalf("expected ~0.5 mid level for 0.025 RMS, got %v", mid)
+
+	// Low-gain / far-field mic: ambient 0.0008 stays flat, speech at 0.006 animates strongly
+	for i := 0; i < 6; i++ {
+		if got := m.Level(0.0008); got != 0 {
+			t.Fatalf("expected 0 for ambient floor, got %v", got)
+		}
 	}
-	if got := NormalizeMeterLevel(0.12); got != 1.0 {
-		t.Fatalf("expected clamped 1.0, got %v", got)
+	var quietPeak float64
+	for i := 0; i < 25; i++ {
+		if lvl := m.Level(0.006); lvl > quietPeak {
+			quietPeak = lvl
+		}
+	}
+	if quietPeak < 0.55 {
+		t.Fatalf("expected adaptive meter to animate strongly on far-field 0.006 RMS, got %.3f", quietPeak)
+	}
+
+	// Loud close-up mic: adapts upward without clipping low-mid speech to 1.0 immediately
+	loudMeter := NewAdaptiveMeter()
+	for i := 0; i < 5; i++ {
+		_ = loudMeter.Level(0.002)
+	}
+	for i := 0; i < 10; i++ {
+		_ = loudMeter.Level(0.10)
+	}
+	mid := loudMeter.Level(0.03)
+	if mid <= 0.3 || mid >= 0.98 {
+		t.Fatalf("expected mid-range response for 0.03 RMS on loud mic, got %.3f", mid)
+	}
+
+	// Steady fan hum at 0.004 settles to 0
+	humMeter := NewAdaptiveMeter()
+	for i := 0; i < 20; i++ {
+		_ = humMeter.Level(0.004)
+	}
+	if got := humMeter.Level(0.004); got != 0 {
+		t.Fatalf("expected steady 0.004 fan hum to settle to 0, got %.3f", got)
 	}
 }
