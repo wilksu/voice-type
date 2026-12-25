@@ -1,0 +1,63 @@
+name: voice-type
+arch: amd64
+platform: linux
+version: "${VERSION}"
+section: utils
+priority: optional
+maintainer: "wilksu <https://github.com/wilksu/voice-type>"
+description: |
+  Local bilingual (Chinese/English) Linux Wayland background voice-input daemon
+  with SenseVoice-Small, Qwen3-ASR ONNX, and HTTP ASR (Vulkan GPU GGUF / OpenAI / whisper-server).
+homepage: "https://github.com/wilksu/voice-type"
+license: "LicenseRef-MITNC-1.0"
+
+contents:
+  - src: dist/voice-type/voice-type
+    dst: /opt/voice-type/voice-type
+    file_info:
+      mode: 0755
+  - src: dist/voice-type/lib/libsherpa-onnx-c-api.so
+    dst: /opt/voice-type/lib/libsherpa-onnx-c-api.so
+    file_info:
+      mode: 0644
+  - src: dist/voice-type/lib/libonnxruntime.so
+    dst: /opt/voice-type/lib/libonnxruntime.so
+    file_info:
+      mode: 0644
+  - src: dist/voice-type/deploy/asr-server/compose.yaml
+    dst: /opt/voice-type/deploy/asr-server/compose.yaml
+    file_info:
+      mode: 0644
+  - src: /opt/voice-type/voice-type
+    dst: /usr/bin/voice-type
+    type: symlink
+  - src: packaging/80-uinput.rules
+    dst: /etc/udev/rules.d/80-uinput.rules
+    type: config|noreplace
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/postinstall.sh
+
+overrides:
+  deb:
+    depends:
+      - pipewire-bin
+      - wl-clipboard
+      - ydotool
+    recommends:
+      - python3-gi
+      - gir1.2-gtk-3.0
+      - gir1.2-gtklayershell-0.1
+      - libnotify-bin
+  rpm:
+    depends:
+      - pipewire-utils
+      - wl-clipboard
+      - ydotool
+    recommends:
+      - python3-gobject
+      - gtk3
+      - gtk-layer-shell
+      - libnotify

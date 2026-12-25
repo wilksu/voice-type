@@ -14,6 +14,7 @@ voice-type/
 │       └── compose.yaml # Optional GPU GGUF llama-server Compose template
 ├── docs/
 │   └── images/          # README screenshots
+├── packaging/           # nFPM packaging config (.deb / .rpm & udev rules)
 ├── scripts/
 │   ├── package.sh       # Run tests and build portable release tarball
 │   ├── install.sh       # One-line installer / in-place upgrader
@@ -71,7 +72,28 @@ sudo udevadm trigger /dev/uinput
 
 ## Installation & Upgrade
 
-### Option 1: One-Line Installer / Upgrader (Recommended)
+### Option 1: Native Distro Packages (`.rpm` / `.deb`, Recommended for Traditional Distros)
+
+Download the `.rpm` or `.deb` package from [GitHub Releases](https://github.com/wilksu/voice-type/releases). System dependencies and `/etc/udev/rules.d/80-uinput.rules` are configured automatically:
+
+```bash
+# Fedora / openSUSE
+sudo dnf install ./voice-type-*-1.x86_64.rpm
+
+# Ubuntu 24.04+ / Debian 13+
+sudo apt install ./voice-type_*_amd64.deb
+```
+
+On first install, add your user to the `input` group, **log out and log back in**, then download a model and enable the user service:
+
+```bash
+sudo usermod -aG input "$USER"   # log out and back in to take effect
+voice-type download-model -source hf-mirror
+voice-type service install
+voice-type doctor
+```
+
+### Option 2: One-Line Installer / Upgrader (Recommended for Bazzite / Immutable Desktops)
 
 Automatically downloads and verifies the latest GitHub Release archive, links `~/.local/bin/voice-type`, checks dependencies, and registers/starts `voice-type.service` via `systemd --user` (preserves existing `config.json` and downloaded models):
 
@@ -92,7 +114,7 @@ bash scripts/install.sh --engine qwen3-asr
 bash scripts/install.sh --skip-model
 ```
 
-### Option 2: Manual Installation from Archive
+### Option 3: Manual Installation from Archive
 
 ```bash
 # 1. Download from GitHub Releases and extract (or use local dist/voice-type-linux-amd64.tar.gz)
