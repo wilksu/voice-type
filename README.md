@@ -14,6 +14,7 @@ voice-type/
 │       └── compose.yaml # 可选 GPU GGUF 识别服务 Compose 模板
 ├── docs/
 │   └── images/          # README 截图资源
+├── packaging/           # nFPM 打包配置（.deb / .rpm 与 udev 规则）
 ├── scripts/
 │   ├── package.sh       # 一键测试并打绿色发布包
 │   ├── install.sh       # 一键安装 / 平滑升级脚本
@@ -71,7 +72,28 @@ sudo udevadm trigger /dev/uinput
 
 ## 安装与升级
 
-### 方式一：一键脚本安装 / 升级（推荐）
+### 方式一：发行版原生安装包（`.rpm` / `.deb`，传统桌面推荐）
+
+从 [GitHub Releases](https://github.com/wilksu/voice-type/releases) 下载对应版本的 `.rpm` 或 `.deb` 包，会自动声明系统依赖并写入 `/etc/udev/rules.d/80-uinput.rules`：
+
+```bash
+# Fedora / openSUSE
+sudo dnf install ./voice-type-*-1.x86_64.rpm
+
+# Ubuntu 24.04+ / Debian 13+
+sudo apt install ./voice-type_*_amd64.deb
+```
+
+首次安装后加入 `input` 组并**注销重登**，再以普通用户初始化模型与自启服务：
+
+```bash
+sudo usermod -aG input "$USER"   # 注销重新登录后生效
+voice-type download-model        # 或参考下文手动放模型
+voice-type service install
+voice-type doctor
+```
+
+### 方式二：一键脚本安装 / 升级（Bazzite / 不可变系统推荐）
 
 从 GitHub Releases 自动下载校验包、创建 `~/.local/bin/voice-type` 软链接、检测依赖并注册启动 `systemd --user` 服务（保留已有 `config.json` 与已下载模型；首次安装若无配置文件，会自动按 `--engine` 初始化）：
 
@@ -92,7 +114,7 @@ bash scripts/install.sh --engine qwen3-asr
 bash scripts/install.sh --skip-model
 ```
 
-### 方式二：手动从压缩包安装
+### 方式三：手动从压缩包安装
 
 ```bash
 # 1. 从 GitHub Releases 下载并解压到用户目录（或使用本地 dist/voice-type-linux-amd64.tar.gz）

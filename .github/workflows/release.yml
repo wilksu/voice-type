@@ -26,6 +26,14 @@ jobs:
         working-directory: go
         run: go test -race -v ./...
 
+      - name: Verify tarball, deb, and rpm packaging
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: |
+          bash scripts/package.sh
+          VERSION=0.0.0-dev go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3 package -f packaging/nfpm.yaml -p deb -t dist/voice-type-linux-amd64.deb
+          VERSION=0.0.0-dev go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3 package -f packaging/nfpm.yaml -p rpm -t dist/voice-type-linux-amd64.rpm
+          ls -lh dist/voice-type-linux-amd64.tar.gz dist/voice-type-linux-amd64.deb dist/voice-type-linux-amd64.rpm
+
   release:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
@@ -40,12 +48,24 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
 
-      - name: Build release package
-        run: bash scripts/package.sh
+      - name: Build release packages (tar.gz, deb, rpm)
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          VERSION="${VERSION#v}"
+          export VERSION
+          bash scripts/package.sh
+          go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3 package -f packaging/nfpm.yaml -p deb -t "dist/voice-type_${VERSION}_amd64.deb"
+          go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3 package -f packaging/nfpm.yaml -p rpm -t "dist/voice-type-${VERSION}-1.x86_64.rpm"
 
-      - name: Generate SHA256 checksum
+      - name: Generate SHA256 checksums
         working-directory: dist
-        run: sha256sum voice-type-linux-amd64.tar.gz > voice-type-linux-amd64.tar.gz.sha256
+        run: |
+          sha256sum voice-type-linux-amd64.tar.gz > voice-type-linux-amd64.tar.gz.sha256
+          for pkg in *.deb *.rpm; do
+            sha256sum "$pkg" > "${pkg}.sha256"
+          done
+          ls -lh *.tar.gz *.deb *.rpm *.sha256
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -54,3 +74,7 @@ jobs:
           files: |
             dist/voice-type-linux-amd64.tar.gz
             dist/voice-type-linux-amd64.tar.gz.sha256
+            dist/*.deb
+            dist/*.deb.sha256
+            dist/*.rpm
+            dist/*.rpm.sha256
