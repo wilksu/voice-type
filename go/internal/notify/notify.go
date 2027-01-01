@@ -26,36 +26,75 @@ var startSoundCandidates = []string{
 }
 
 type hudClient struct {
-	bottomPercent float64
-	mu            sync.Mutex
-	cmd           *exec.Cmd
-	stdin         io.WriteCloser
+	bottomPercent   float64
+	cooldown        time.Duration
+	spawnFn         func() (*exec.Cmd, io.WriteCloser)
+	mu              sync.Mutex
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	failures        int
+	lastRestartTime time.Time
+	permanentlyDead bool
+}
+
+const (
+	systemPythonPath   = "/usr/bin/python3"
+	hudPythonProbe     = "import sys, gi; gi.require_version('Gtk','3.0'); gi.require_version('GtkLayerShell','0.1'); from gi.repository import Gtk, GtkLayerShell; ok, _ = Gtk.init_check([]); sys.exit(0 if (ok and GtkLayerShell.is_supported()) else ('GtkLayerShell not supported by current Wayland compositor' if ok else 'Gtk.init_check failed (no graphical display)'))"
+	hudRestartCooldown = 3 * time.Second
+	hudMaxFailures     = 3
+)
+
+func findHudPython() (string, error) {
+	candidates := make([]string, 0, 2)
+	if _, err := os.Stat(systemPythonPath); err == nil {
+		candidates = append(candidates, systemPythonPath)
+	}
+	if p, err := exec.LookPath("python3"); err == nil && p != systemPythonPath {
+		candidates = append(candidates, p)
+	}
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("python3 not found")
+	}
+
+	var errs []string
+	for _, py := range candidates {
+		out, err := exec.Command(py, "-c", hudPythonProbe).CombinedOutput()
+		if err == nil {
+			return py, nil
+		}
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		errs = append(errs, fmt.Sprintf("%s: %s", py, detail))
+	}
+	return "", fmt.Errorf("%s", strings.Join(errs, "; "))
+}
+
+// CheckLayerShellHUD verifies that Python GTK3 + GtkLayerShell is installed and
+// supported by the active Wayland compositor, returning the resolved python3 path.
+func CheckLayerShellHUD() (string, error) {
+	return findHudPython()
 }
 
 // HasLayerShellHUD reports whether Python GTK3 + GtkLayerShell is available.
 func HasLayerShellHUD() bool {
-	py, err := exec.LookPath("python3")
-	if err != nil {
-		return false
-	}
-	checkLayer := exec.Command(py, "-c", "import gi; gi.require_version('Gtk','3.0'); gi.require_version('GtkLayerShell','0.1'); from gi.repository import GtkLayerShell")
-	return checkLayer.Run() == nil
+	_, err := CheckLayerShellHUD()
+	return err == nil
 }
 
 func findHudScript() (string, string) {
-	py, err := exec.LookPath("python3")
+	py, err := findHudPython()
 	if err != nil {
-		return "", ""
-	}
-	checkLayer := exec.Command(py, "-c", "import gi; gi.require_version('Gtk','3.0'); gi.require_version('GtkLayerShell','0.1'); from gi.repository import GtkLayerShell")
-	if err := checkLayer.Run(); err != nil {
 		logger.Warnf("Python GTK3+GtkLayerShell unavailable (%v); falling back to OSD/sound feedback", err)
 		return "", ""
 	}
-	if script, err := assets.ScriptPath("hud.py"); err == nil {
-		return py, script
+	script, err := assets.ScriptPath("hud.py")
+	if err != nil {
+		logger.Warnf("Failed to extract hud.py (%v); falling back to OSD/sound feedback", err)
+		return "", ""
 	}
-	return "", ""
+	return py, script
 }
 
 func pipeHudLogs(r io.Reader) {
@@ -87,10 +126,10 @@ func waitProcessWithTimeout(cmd *exec.Cmd, timeout time.Duration) {
 	}
 }
 
-func newHudClient(bottomPercent float64) *hudClient {
+func startHudProcess(bottomPercent float64) (*exec.Cmd, io.WriteCloser) {
 	py, script := findHudScript()
 	if py == "" || script == "" {
-		return nil
+		return nil, nil
 	}
 	if bottomPercent <= 0 {
 		bottomPercent = 12.0
@@ -100,61 +139,143 @@ func newHudClient(bottomPercent float64) *hudClient {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		logger.Warnf("Failed to open HUD stdin: %v", err)
-		return nil
+		return nil, nil
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		logger.Warnf("Failed to open HUD stderr: %v", err)
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		if stderr != nil {
+			_ = stderr.Close()
+		}
 		logger.Warnf("Failed to start HUD: %v", err)
-		return nil
+		return nil, nil
 	}
 	if stderr != nil {
 		go pipeHudLogs(stderr)
 	}
-	return &hudClient{bottomPercent: bottomPercent, cmd: cmd, stdin: stdin}
+	return cmd, stdin
 }
 
-func (h *hudClient) send(payload map[string]any) {
+func newHudClient(bottomPercent float64) *hudClient {
+	cmd, stdin := startHudProcess(bottomPercent)
+	if cmd == nil || stdin == nil {
+		return nil
+	}
+	return &hudClient{
+		bottomPercent: bottomPercent,
+		cooldown:      hudRestartCooldown,
+		cmd:           cmd,
+		stdin:         stdin,
+	}
+}
+
+func (h *hudClient) teardownLocked() {
+	if h.stdin != nil {
+		_ = h.stdin.Close()
+		h.stdin = nil
+	}
+	if h.cmd != nil {
+		if h.cmd.Process != nil {
+			_ = h.cmd.Process.Kill()
+		}
+		waitProcessWithTimeout(h.cmd, time.Second)
+		h.cmd = nil
+	}
+}
+
+func (h *hudClient) effectiveCooldown() time.Duration {
+	if h.cooldown > 0 {
+		return h.cooldown
+	}
+	return hudRestartCooldown
+}
+
+func (h *hudClient) tryRestartLocked() bool {
+	if h.permanentlyDead {
+		return false
+	}
+	now := time.Now()
+	cd := h.effectiveCooldown()
+	if !h.lastRestartTime.IsZero() && now.Sub(h.lastRestartTime) < cd {
+		return false
+	}
+	h.lastRestartTime = now
+	spawn := h.spawnFn
+	if spawn == nil {
+		spawn = func() (*exec.Cmd, io.WriteCloser) {
+			return startHudProcess(h.bottomPercent)
+		}
+	}
+	cmd, stdin := spawn()
+	if stdin == nil {
+		h.failures++
+		if h.failures >= hudMaxFailures {
+			h.permanentlyDead = true
+			logger.Warnf("HUD failed %d consecutive restarts; disabling HUD and using OSD/sound fallback", h.failures)
+		}
+		return false
+	}
+	h.cmd = cmd
+	h.stdin = stdin
+	return true
+}
+
+func (h *hudClient) send(payload map[string]any, allowRestart bool) bool {
 	if h == nil {
-		return
+		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.permanentlyDead {
+		return false
+	}
+	didRestart := false
 	if h.stdin == nil {
-		return
+		if !allowRestart || !h.tryRestartLocked() {
+			return false
+		}
+		didRestart = true
 	}
 	b, _ := json.Marshal(payload)
-	if _, err := h.stdin.Write(append(b, '\n')); err != nil {
-		logger.Warnf("HUD write failed (%v); restarting HUD subprocess", err)
-		_ = h.stdin.Close()
-		h.stdin = nil
-		if h.cmd != nil {
-			if h.cmd.Process != nil {
-				_ = h.cmd.Process.Kill()
-			}
-			waitProcessWithTimeout(h.cmd, time.Second)
-			h.cmd = nil
+	line := append(b, '\n')
+	if _, err := h.stdin.Write(line); err != nil {
+		logger.Warnf("HUD write failed (%v)", err)
+		h.teardownLocked()
+		h.failures++
+		if h.failures >= hudMaxFailures {
+			h.permanentlyDead = true
+			logger.Warnf("HUD crashed %d times; disabling HUD and using OSD/sound fallback", h.failures)
+			return false
 		}
-		if restarted := newHudClient(h.bottomPercent); restarted != nil {
-			h.cmd = restarted.cmd
-			h.stdin = restarted.stdin
-			_, _ = h.stdin.Write(append(b, '\n'))
+		if !allowRestart || !h.tryRestartLocked() {
+			return false
+		}
+		didRestart = true
+		if _, retryErr := h.stdin.Write(line); retryErr != nil {
+			h.teardownLocked()
+			return false
 		}
 	}
+	if !didRestart && (h.lastRestartTime.IsZero() || time.Since(h.lastRestartTime) >= h.effectiveCooldown()) {
+		h.failures = 0
+	}
+	return true
 }
 
-func (h *hudClient) show(state, text string) {
-	h.send(map[string]any{"action": "show", "state": state, "text": text})
+func (h *hudClient) show(state, text string) bool {
+	return h.send(map[string]any{"action": "show", "state": state, "text": text}, true)
 }
 
 func (h *hudClient) setLevel(level float64) {
-	h.send(map[string]any{"action": "level", "level": level})
+	// Never respawn HUD on 40ms level ticks if the subprocess died.
+	h.send(map[string]any{"action": "level", "level": level}, false)
 }
 
-func (h *hudClient) hide() {
-	h.send(map[string]any{"action": "hide"})
+func (h *hudClient) hide() bool {
+	return h.send(map[string]any{"action": "hide"}, false)
 }
 
 func (h *hudClient) close() {
@@ -228,7 +349,7 @@ func NewStatusNotifier(cfg config.NotifyConfig) *StatusNotifier {
 		}
 	}
 
-	if mode == "osd" && conn == nil {
+	if (mode == "osd" || mode == "hud") && conn == nil {
 		if c, err := dbus.SessionBus(); err == nil {
 			conn = c
 		}
@@ -302,7 +423,9 @@ func (n *StatusNotifier) OnListeningStart() {
 	switch n.mode {
 	case "hud":
 		n.playSound()
-		n.hud.show("listening", "正在聆听...")
+		if !n.hud.show("listening", "正在聆听...") {
+			n.osdShow("audio-input-microphone", "正在聆听...")
+		}
 	case "osd":
 		n.playSound()
 		n.osdShow("audio-input-microphone", "正在聆听...")
@@ -325,7 +448,9 @@ func (n *StatusNotifier) OnListeningPreview(text string) {
 	}
 	switch n.mode {
 	case "hud":
-		n.hud.show("listening", text)
+		if !n.hud.show("listening", text) {
+			n.osdShow("audio-input-microphone", text)
+		}
 	case "osd":
 		n.osdShow("audio-input-microphone", text)
 	}
@@ -334,7 +459,9 @@ func (n *StatusNotifier) OnListeningPreview(text string) {
 func (n *StatusNotifier) OnProcessing() {
 	switch n.mode {
 	case "hud":
-		n.hud.show("processing", "识别与润色中...")
+		if !n.hud.show("processing", "识别与润色中...") {
+			n.osdShow("document-edit", "识别与润色中...")
+		}
 	case "osd":
 		n.osdShow("document-edit", "识别与润色中...")
 	case "notify":
@@ -346,7 +473,9 @@ func (n *StatusNotifier) OnProcessing() {
 func (n *StatusNotifier) OnInjecting() {
 	switch n.mode {
 	case "hud":
-		n.hud.hide()
+		if !n.hud.hide() {
+			n.osdHide()
+		}
 	case "osd":
 		n.osdHide()
 	}
@@ -355,7 +484,9 @@ func (n *StatusNotifier) OnInjecting() {
 func (n *StatusNotifier) OnDone(preview string) {
 	switch n.mode {
 	case "hud":
-		n.hud.hide()
+		if !n.hud.hide() {
+			n.osdHide()
+		}
 	case "osd":
 		n.osdHide()
 	case "notify":

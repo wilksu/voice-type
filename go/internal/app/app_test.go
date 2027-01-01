@@ -2,7 +2,16 @@ package app
 
 import (
 	"math"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"voice-type/internal/audio"
+	"voice-type/internal/config"
+	"voice-type/internal/hotkey"
+	"voice-type/internal/injector"
+	"voice-type/internal/notify"
 )
 
 func TestComputeRMS(t *testing.T) {
@@ -147,5 +156,66 @@ func TestAdaptiveMeter(t *testing.T) {
 	}
 	if got := humMeter.Level(0.004); got != 0 {
 		t.Fatalf("expected steady 0.004 fan hum to settle to 0, got %.3f", got)
+	}
+}
+
+func TestReloadAndStopAbortActiveRecordingAndWaitPipeline(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := config.DefaultConfig()
+	cfg.Asr.Engine = "http-asr"
+	cfg.Notify.Enabled = false
+	cfg.Notify.Mode = "off"
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save config: %v", err)
+	}
+
+	a := &VoiceTypeApp{
+		cfgPath:  cfgPath,
+		cfg:      cfg,
+		recorder: audio.NewPipeWireRecorder(audio.SampleRate),
+		injector: injector.NewWaylandTextInjector(cfg.Injector),
+		notifier: notify.NewStatusNotifier(cfg.Notify),
+		meter:    NewAdaptiveMeter(),
+		reloadCh: make(chan struct{}, 1),
+	}
+	listener, err := hotkey.NewEvdevListener(cfg.Hotkey, nil, nil)
+	if err != nil {
+		t.Fatalf("NewEvdevListener: %v", err)
+	}
+	a.listener = listener
+
+	meterStop := make(chan struct{})
+	a.recording = true
+	a.meterStop = meterStop
+	a.maxDurTimer = time.AfterFunc(time.Hour, func() {})
+
+	// Reload mid-recording must abort active capture, stop meter loop, and clear timer.
+	cfg.Hotkey.Key = "KEY_F13"
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save updated config: %v", err)
+	}
+	a.Reload()
+
+	if a.recording {
+		t.Fatalf("expected Reload() to abort active recording")
+	}
+	select {
+	case <-meterStop:
+	default:
+		t.Fatalf("expected meterStop channel closed on Reload() abort")
+	}
+
+	// waitPipeline blocks until in-flight ASR/inject job completes.
+	var finished atomic.Bool
+	a.pipelineWG.Add(1)
+	go func() {
+		defer a.pipelineWG.Done()
+		time.Sleep(40 * time.Millisecond)
+		finished.Store(true)
+	}()
+	a.Stop()
+	a.waitPipeline(time.Second)
+	if !finished.Load() {
+		t.Fatalf("expected waitPipeline to wait for in-flight pipeline job before teardown")
 	}
 }

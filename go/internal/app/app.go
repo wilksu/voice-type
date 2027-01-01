@@ -18,6 +18,7 @@ import (
 	"voice-type/internal/logger"
 	"voice-type/internal/notify"
 	"voice-type/internal/polish"
+	"voice-type/internal/service"
 	"voice-type/internal/settingsweb"
 	"voice-type/internal/tray"
 )
@@ -240,6 +241,7 @@ type VoiceTypeApp struct {
 	maxDurTimer   *time.Timer
 	idleTimer     *time.Timer
 	meterStop     chan struct{}
+	pipelineWG    sync.WaitGroup
 }
 
 func New(cfgPath string, cfg config.AppConfig) *VoiceTypeApp {
@@ -397,6 +399,51 @@ func (a *VoiceTypeApp) onStart() bool {
 	return true
 }
 
+func (a *VoiceTypeApp) abortRecording(reason string) {
+	a.mu.Lock()
+	if !a.recording {
+		a.mu.Unlock()
+		return
+	}
+	sid := a.sessionID.Load()
+	a.recording = false
+	a.stopMeterLocked()
+	if a.maxDurTimer != nil {
+		a.maxDurTimer.Stop()
+		a.maxDurTimer = nil
+	}
+	listener := a.listener
+	notifier := a.notifier
+	a.mu.Unlock()
+
+	if listener != nil {
+		listener.ResetActive()
+	}
+	if a.recorder != nil {
+		_ = a.recorder.Stop()
+	}
+	if a.injector != nil {
+		a.injector.CancelBackup()
+	}
+	if notifier != nil {
+		notifier.OnDone("")
+	}
+	logger.Infof("[sid=%d] Recording aborted (%s)", sid, reason)
+}
+
+func (a *VoiceTypeApp) waitPipeline(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		a.pipelineWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		logger.Warnf("Timed out after %v waiting for in-flight ASR/inject job during shutdown", timeout)
+	}
+}
+
 func (a *VoiceTypeApp) stopMeterLocked() {
 	if a.meterStop != nil {
 		close(a.meterStop)
@@ -478,10 +525,12 @@ func (a *VoiceTypeApp) onStop() {
 		return
 	}
 
+	a.pipelineWG.Add(1)
 	go a.processAudio(sid, rec.Samples, rec.SampleRate, rec.DurationSec)
 }
 
 func (a *VoiceTypeApp) processAudio(sid int64, samples []float32, sampleRate int, durationSec float64) {
+	defer a.pipelineWG.Done()
 	t0 := time.Now()
 	a.processMu.Lock()
 	defer a.processMu.Unlock()
@@ -635,6 +684,9 @@ func (a *VoiceTypeApp) Run() error {
 	tr, err := tray.Start(true, a.polishEnabled.Load(), a.cfg.Hotkey.Key, tray.Callbacks{
 		OnToggleEnabled: func(enabled bool) {
 			a.enabled.Store(enabled)
+			if !enabled {
+				a.abortRecording("paused")
+			}
 			a.recorder.SetEnabled(enabled)
 			a.mu.Lock()
 			l := a.listener
@@ -673,6 +725,7 @@ func (a *VoiceTypeApp) Run() error {
 	}
 
 	defer a.notifier.Close()
+	defer a.waitPipeline(5 * time.Second)
 	a.notifier.OnReady(a.cfg.Hotkey.Key)
 	a.scheduleIdleUnload()
 
@@ -715,6 +768,7 @@ func (a *VoiceTypeApp) Reload() {
 	}
 
 	a.cancelIdleUnload()
+	a.abortRecording("config reload")
 
 	a.mu.Lock()
 	oldKey := a.cfg.Hotkey.Key
@@ -785,12 +839,17 @@ func (a *VoiceTypeApp) Reload() {
 }
 
 func OpenSettingsWindow(cfgPath string) {
-	settingsweb.OpenAndWait(cfgPath, nil)
+	settingsweb.OpenAndWait(cfgPath, func() {
+		if err := service.ReloadIfActive(); err != nil {
+			logger.Warnf("Failed to reload %s after saving settings: %v", service.ServiceName, err)
+		}
+	})
 }
 
 func (a *VoiceTypeApp) Stop() {
 	a.quitting.Store(true)
 	a.cancelIdleUnload()
+	a.abortRecording("shutdown")
 	a.mu.Lock()
 	a.stopMeterLocked()
 	if a.maxDurTimer != nil {

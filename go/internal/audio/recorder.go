@@ -289,9 +289,12 @@ func (r *PipeWireRecorder) spawnPipeWire() (*exec.Cmd, io.ReadCloser, io.ReadClo
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		_ = stdout.Close()
 		return nil, nil, nil, err
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
 		return nil, nil, nil, err
 	}
 	return cmd, stdout, stderr, nil

@@ -194,10 +194,17 @@ for cmd in pw-record wl-copy wl-paste ydotool ydotoold; do
 	fi
 done
 
-HUD_OK=1
-if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('GtkLayerShell', '0.1'); from gi.repository import Gtk, GtkLayerShell" >/dev/null 2>&1; then
-	HUD_OK=0
+HUD_OK=0
+HUD_PROBE="import gi; gi.require_version('Gtk', '3.0'); gi.require_version('GtkLayerShell', '0.1'); from gi.repository import Gtk, GtkLayerShell"
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+	HUD_PROBE="$HUD_PROBE; import sys; ok, _ = Gtk.init_check([]); sys.exit(0 if (ok and GtkLayerShell.is_supported()) else 1)"
 fi
+for py in /usr/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+	if [[ -n "$py" && -x "$py" ]] && "$py" -c "$HUD_PROBE" >/dev/null 2>&1; then
+		HUD_OK=1
+		break
+	fi
+done
 
 INSTALL_HINT="$(detect_distro_hint)"
 if [[ ${#MISSING_REQ[@]} -gt 0 ]]; then
@@ -227,20 +234,9 @@ if [[ "${XDG_SESSION_TYPE:-}" != "wayland" && -z "${WAYLAND_DISPLAY:-}" ]]; then
 	echo "[WARN] Current shell does not appear to be inside a Wayland session (WAYLAND_DISPLAY unset)."
 fi
 
-MODEL_BASE="$HOME/.local/share/voice-type/models"
 if [[ $SKIP_MODEL -eq 0 ]]; then
-	MODEL_READY=0
-	if [[ "$ENGINE" == "sensevoice" && -f "$MODEL_BASE/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt" ]]; then
-		MODEL_READY=1
-	elif [[ "$ENGINE" == "qwen3-asr" && -f "$MODEL_BASE/sherpa-onnx-qwen3-asr-0.6B-int8/conv_frontend.onnx" ]]; then
-		MODEL_READY=1
-	fi
-	if [[ $MODEL_READY -eq 1 ]]; then
-		echo "==> ASR model ($ENGINE) already present; skipping download."
-	else
-		echo "==> Downloading ASR model ($ENGINE)..."
-		"$OPT_DIR/voice-type" download-model -engine "$ENGINE"
-	fi
+	echo "==> Ensuring ASR model ($ENGINE) is present..."
+	"$OPT_DIR/voice-type" download-model -engine "$ENGINE"
 fi
 
 CONFIG_FILE="$HOME/.config/voice-type/config.json"

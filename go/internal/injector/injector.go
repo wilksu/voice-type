@@ -32,8 +32,9 @@ const (
 )
 
 var (
-	sensitiveOnce      sync.Once
-	sensitiveSupported bool
+	sensitiveOnce        sync.Once
+	sensitiveSupported   bool
+	ydotooldStartTimeout = 2500 * time.Millisecond
 )
 
 func wlCopySupportsSensitive() bool {
@@ -222,6 +223,21 @@ func pipeYdotooldStderr(r io.Reader, tail *string, mu *sync.Mutex) {
 	}
 }
 
+func stopYdotooldProcess(cmd *exec.Cmd, grace time.Duration) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(os.Interrupt)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(grace):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+}
+
 func (w *WaylandTextInjector) EnsureYdotoold() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -230,9 +246,8 @@ func (w *WaylandTextInjector) EnsureYdotoold() error {
 	if IsSocketAlive(sock) {
 		return nil
 	}
-	if w.ydotooldCmd != nil && w.ydotooldCmd.Process != nil {
-		_ = w.ydotooldCmd.Process.Kill()
-		_ = w.ydotooldCmd.Wait()
+	if w.ydotooldCmd != nil {
+		stopYdotooldProcess(w.ydotooldCmd, 500*time.Millisecond)
 		w.ydotooldCmd = nil
 	}
 	if _, err := os.Stat(sock); err == nil {
@@ -252,20 +267,26 @@ func (w *WaylandTextInjector) EnsureYdotoold() error {
 		return fmt.Errorf("failed to open ydotoold stderr pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stderrPipe.Close()
 		return fmt.Errorf("failed to start ydotoold: %w", err)
 	}
-	w.ydotooldCmd = cmd
 
 	var tailMu sync.Mutex
 	var stderrTail string
 	go pipeYdotooldStderr(stderrPipe, &stderrTail, &tailMu)
 
-	for i := 0; i < 25; i++ {
+	deadline := time.Now().Add(ydotooldStartTimeout)
+	for {
 		if IsSocketAlive(sock) {
+			w.ydotooldCmd = cmd
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
+	stopYdotooldProcess(cmd, 500*time.Millisecond)
 	tailMu.Lock()
 	lastErr := stderrTail
 	tailMu.Unlock()
@@ -289,17 +310,7 @@ func (w *WaylandTextInjector) Cleanup() {
 	w.ydotooldCmd = nil
 	w.mu.Unlock()
 
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(os.Interrupt)
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-	}
+	stopYdotooldProcess(cmd, 2*time.Second)
 }
 
 func pickPrimaryMime(listOutput string) string {

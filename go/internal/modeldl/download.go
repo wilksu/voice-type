@@ -129,15 +129,24 @@ func downloadSet(baseDir, modelName, msBase, hfBase, source string, force bool, 
 	return nil
 }
 
+func newDownloadHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{
+		Transport: tr,
+		Timeout:   30 * time.Minute,
+	}
+}
+
 func downloadFile(url, dest string) error {
 	fmt.Printf("Downloading %s -> %s\n", url, dest)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "voice-type/0.1")
+	req.Header.Set("User-Agent", "voice-type")
 
-	client := &http.Client{Timeout: 30 * time.Minute}
+	client := newDownloadHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -153,6 +162,10 @@ func downloadFile(url, dest string) error {
 	if err != nil {
 		return err
 	}
+	cleanupPart := func() {
+		_ = out.Close()
+		_ = os.Remove(part)
+	}
 
 	started := time.Now()
 	lastReport := started
@@ -162,7 +175,7 @@ func downloadFile(url, dest string) error {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				_ = out.Close()
+				cleanupPart()
 				return wErr
 			}
 			total += int64(n)
@@ -184,11 +197,16 @@ func downloadFile(url, dest string) error {
 			break
 		}
 		if readErr != nil {
-			_ = out.Close()
+			cleanupPart()
 			return readErr
 		}
 	}
+	if resp.ContentLength > 0 && total != resp.ContentLength {
+		cleanupPart()
+		return fmt.Errorf("incomplete download for %s: got %d of %d bytes", url, total, resp.ContentLength)
+	}
 	if err := out.Close(); err != nil {
+		_ = os.Remove(part)
 		return err
 	}
 	return os.Rename(part, dest)

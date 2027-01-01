@@ -3,8 +3,13 @@ package injector
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -238,5 +243,44 @@ func TestReadLimitedCommandOutputTruncatesWithoutTimeout(t *testing.T) {
 	}
 	if elapsed >= 500*time.Millisecond {
 		t.Fatalf("expected immediate cancellation without waiting for timeout, took %v", elapsed)
+	}
+}
+
+func TestEnsureYdotooldReapsTimedOutProcess(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "ydotoold.pid")
+	fakeBin := filepath.Join(dir, "ydotoold")
+	script := "#!/bin/sh\necho $$ > " + pidFile + "\nexec sleep 30\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake ydotoold: %v", err)
+	}
+
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("YDOTOOL_SOCKET", filepath.Join(dir, "never.sock"))
+
+	origTimeout := ydotooldStartTimeout
+	ydotooldStartTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { ydotooldStartTimeout = origTimeout })
+
+	inj := NewWaylandTextInjector(config.DefaultConfig().Injector)
+	err := inj.EnsureYdotoold()
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error from EnsureYdotoold, got %v", err)
+	}
+	if inj.ydotooldCmd != nil {
+		t.Fatalf("expected ydotooldCmd cleared on startup timeout")
+	}
+
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("expected fake ydotoold to write PID file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid pid %q: %v", string(rawPID), err)
+	}
+	if killErr := syscall.Kill(pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("expected timed-out ydotoold child (pid=%d) to be killed and reaped, kill(0)=%v", pid, killErr)
 	}
 }

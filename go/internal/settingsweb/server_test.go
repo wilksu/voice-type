@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -190,6 +191,55 @@ func TestSaveValidatesLocalModelAndPersistsHTTPFields(t *testing.T) {
 	}
 	if saved.Asr.HTTPModel != httpModel || saved.Asr.HTTPAPIKey != httpKey || saved.Asr.HTTPProtocol != "openai" {
 		t.Fatalf("unexpected saved http fields: %+v", saved.Asr)
+	}
+
+	// Invalid hotkey key must return 400 without corrupting saved config.
+	badKeyBody, _ := json.Marshal(savePayload{
+		HotkeyKey: "KEY_NOT_A_REAL_KEY",
+		AsrEngine: "http-asr",
+	})
+	reqBadKey, _ := http.NewRequest(http.MethodPost, inst.url+"/api/save", bytes.NewReader(badKeyBody))
+	reqBadKey.Header.Set("X-Session-Token", inst.token)
+	reqBadKey.Header.Set("Content-Type", "application/json")
+	resBadKey, err := http.DefaultClient.Do(reqBadKey)
+	if err != nil {
+		t.Fatalf("POST /api/save invalid hotkey failed: %v", err)
+	}
+	_ = resBadKey.Body.Close()
+	if resBadKey.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid hotkey key, got %d", resBadKey.StatusCode)
+	}
+
+	// Corrupted config.json on disk must NOT be silently overwritten with defaults on /api/save.
+	corruptJSON := []byte(`{"hotkey": {"key": "KEY_F13", BROKEN_JSON`)
+	if err := os.WriteFile(cfgPath, corruptJSON, 0o644); err != nil {
+		t.Fatalf("write corrupt config: %v", err)
+	}
+	reqCorruptGet, _ := http.NewRequest(http.MethodGet, inst.url+"/api/config", nil)
+	reqCorruptGet.Header.Set("X-Session-Token", inst.token)
+	resCorruptGet, err := http.DefaultClient.Do(reqCorruptGet)
+	if err != nil {
+		t.Fatalf("GET /api/config corrupt failed: %v", err)
+	}
+	_ = resCorruptGet.Body.Close()
+	if resCorruptGet.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt config GET, got %d", resCorruptGet.StatusCode)
+	}
+
+	reqCorruptSave, _ := http.NewRequest(http.MethodPost, inst.url+"/api/save", bytes.NewReader(okBody))
+	reqCorruptSave.Header.Set("X-Session-Token", inst.token)
+	reqCorruptSave.Header.Set("Content-Type", "application/json")
+	resCorruptSave, err := http.DefaultClient.Do(reqCorruptSave)
+	if err != nil {
+		t.Fatalf("POST /api/save corrupt failed: %v", err)
+	}
+	_ = resCorruptSave.Body.Close()
+	if resCorruptSave.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt config save, got %d", resCorruptSave.StatusCode)
+	}
+	onDisk, _ := os.ReadFile(cfgPath)
+	if !bytes.Equal(onDisk, corruptJSON) {
+		t.Fatalf("expected corrupt user config file left untouched, got overwritten: %s", string(onDisk))
 	}
 }
 
