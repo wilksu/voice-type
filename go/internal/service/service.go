@@ -75,6 +75,19 @@ func Uninstall() error {
 	return nil
 }
 
+// IsActive reports whether voice-type.service is currently active under systemd --user.
+func IsActive() bool {
+	return exec.Command("systemctl", "--user", "is-active", "--quiet", ServiceName).Run() == nil
+}
+
+// ReloadIfActive sends a reload (SIGHUP) or restart to voice-type.service if it is currently running.
+func ReloadIfActive() error {
+	if !IsActive() {
+		return nil
+	}
+	return exec.Command("systemctl", "--user", "reload-or-restart", ServiceName).Run()
+}
+
 func Control(action string) error {
 	switch action {
 	case "start", "stop", "restart", "status":

@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"voice-type/internal/app"
 	"voice-type/internal/asr"
@@ -103,18 +102,22 @@ func cmdRun(cfgPath string) int {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
 	go func() {
+		stopping := false
 		for sig := range sigCh {
 			if sig == syscall.SIGHUP {
-				application.Reload()
+				if !stopping {
+					application.Reload()
+				}
 				continue
 			}
+			if stopping {
+				logger.Warnf("Received second termination signal (%v); forcing immediate exit", sig)
+				os.Exit(130)
+			}
+			stopping = true
 			application.Stop()
-			go func() {
-				time.Sleep(2 * time.Second)
-				os.Exit(0)
-			}()
-			return
 		}
 	}()
 
@@ -230,12 +233,10 @@ func cmdASRServer(cfgPath string, args []string) int {
 					return 1
 				}
 				fmt.Printf("Activated http-asr (%s) in %s\n", cfg.Asr.HTTPBaseURL, config.ResolveConfigPath(cfgPath))
-				if exec.Command("systemctl", "--user", "is-active", "--quiet", service.ServiceName).Run() == nil {
-					if relErr := exec.Command("systemctl", "--user", "reload-or-restart", service.ServiceName).Run(); relErr != nil {
-						log.Printf("Warning: failed to reload %s: %v", service.ServiceName, relErr)
-					} else {
-						fmt.Printf("Reloaded %s\n", service.ServiceName)
-					}
+				if relErr := service.ReloadIfActive(); relErr != nil {
+					log.Printf("Warning: failed to reload %s: %v", service.ServiceName, relErr)
+				} else if service.IsActive() {
+					fmt.Printf("Reloaded %s\n", service.ServiceName)
 				}
 			} else if !strings.EqualFold(strings.TrimSpace(cfg.Asr.Engine), "http-asr") {
 				fmt.Println("Next: run 'voice-type asr-server install -activate' or switch engine to http-asr in 'voice-type settings'.")
@@ -325,10 +326,10 @@ func cmdDoctor(cfgPath string) int {
 		fmt.Println("  LLM polish server: DISABLED")
 	}
 
-	if notify.HasLayerShellHUD() {
-		fmt.Println("  HUD backend      : OK (GTK3 + GtkLayerShell)")
+	if pyPath, hudErr := notify.CheckLayerShellHUD(); hudErr == nil {
+		fmt.Printf("  HUD backend      : OK (GTK3 + GtkLayerShell via %s)\n", pyPath)
 	} else {
-		fmt.Println("  HUD backend      : UNAVAILABLE (OSD/sound fallback)")
+		fmt.Printf("  HUD backend      : UNAVAILABLE (OSD/sound fallback: %v)\n", hudErr)
 	}
 	fmt.Printf("  Log file         : %s\n", logger.LogFilePath())
 

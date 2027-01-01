@@ -19,6 +19,7 @@ import (
 
 	"voice-type/internal/asr"
 	"voice-type/internal/config"
+	"voice-type/internal/hotkey"
 	"voice-type/internal/hotwords"
 	"voice-type/internal/polish"
 )
@@ -165,7 +166,11 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 		if !inst.authorized(w, r) {
 			return
 		}
-		cfg, _ := config.Load(cfgPath)
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			writeJSONErr(w, http.StatusInternalServerError, fmt.Sprintf("读取配置文件失败 (%s): %v", config.ResolveConfigPath(cfgPath), err))
+			return
+		}
 		hwText, _ := hotwords.ReadRaw(cfg.Asr.ResolvedHotwordsFile())
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
@@ -281,11 +286,23 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 			writeJSONErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		cfg, _ := config.Load(cfgPath)
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			writeJSONErr(w, http.StatusInternalServerError, fmt.Sprintf("读取现有配置失败，为避免覆盖已取消保存: %v", err))
+			return
+		}
 		if p.HotkeyKey != "" {
+			if _, err := hotkey.ResolveKeycode(p.HotkeyKey); err != nil {
+				writeJSONErr(w, http.StatusBadRequest, fmt.Sprintf("无效的快捷键 %q: %v", p.HotkeyKey, err))
+				return
+			}
 			cfg.Hotkey.Key = p.HotkeyKey
 		}
 		if p.HotkeyMode != "" {
+			if p.HotkeyMode != "push_to_talk" && p.HotkeyMode != "toggle" {
+				writeJSONErr(w, http.StatusBadRequest, fmt.Sprintf("无效的触发模式 %q", p.HotkeyMode))
+				return
+			}
 			cfg.Hotkey.Mode = p.HotkeyMode
 		}
 		if p.AsrEngine != "" && p.AsrEngine != cfg.Asr.Engine {
@@ -382,6 +399,13 @@ func startServer(cfgPath string, onReload func(), idleTimeout time.Duration, onC
 	return inst, nil
 }
 
+func openBrowserURL(url string) {
+	cmd := exec.Command("xdg-open", url)
+	if err := cmd.Start(); err == nil {
+		go func() { _ = cmd.Wait() }()
+	}
+}
+
 func openInternal(cfgPath string, onReload func(), openBrowser bool) <-chan struct{} {
 	mu.Lock()
 	if activeURL != "" && activeDone != nil {
@@ -389,7 +413,7 @@ func openInternal(cfgPath string, onReload func(), openBrowser bool) <-chan stru
 		done := activeDone
 		mu.Unlock()
 		if openBrowser {
-			_ = exec.Command("xdg-open", url).Start()
+			openBrowserURL(url)
 		}
 		return done
 	}
@@ -418,7 +442,7 @@ func openInternal(cfgPath string, onReload func(), openBrowser bool) <-chan stru
 
 	log.Printf("Settings UI available at %s (auto-closes after %v idle)", url, defaultIdleTimeout)
 	if openBrowser {
-		_ = exec.Command("xdg-open", url).Start()
+		openBrowserURL(url)
 	}
 	return inst.done
 }
